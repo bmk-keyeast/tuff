@@ -1,0 +1,34 @@
+# Real DeepSeek-V4.1-Flash-1017 forward pass, streamed from the Hugging Face checkpoint layer by layer (ds_trace.py),
+# then the routing / placement / adaptive-cache analysis. A full run reads ~300 GB over HTTP.
+name: ds-trace
+on:
+  workflow_dispatch:
+    inputs:
+      tokens: { description: "tokens per text", default: "1024" }
+      layers: { description: "decoder layers to run (40 = full model + analysis)", default: "40" }
+
+permissions:
+  contents: write
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q transformers tokenizers sympy numpy pyarrow huggingface_hub
+      - run: python -u ds_trace.py --tokens "${{ inputs.tokens }}" --layers "${{ inputs.layers }}"
+      - run: python ds_trace.py analyze | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: ds-routes, path: results/ds_routes.npz, if-no-files-found: ignore }
+      - name: commit results
+        if: inputs.layers == '40'
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add results/ds_trace.md results/ds_routes.npz
+          git commit -m "ds-trace: real DeepSeek-V4.1-Flash forward pass, ${{ inputs.tokens }} tokens per text"
+          for i in 1 2 3; do git pull --rebase -q && git push -q && exit 0; sleep 5; done; exit 1
