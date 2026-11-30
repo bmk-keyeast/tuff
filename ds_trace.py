@@ -265,10 +265,93 @@ def texts(tok, T, code):
     return out
 
 
+class Head(torch.nn.Module):
+    """The LM head with its bf16 weight kept as is, fp32 logits in vocab slices."""
+
+    def __init__(self, W):
+        super().__init__()
+        self.W = W
+
+    def forward(self, x, full_logits=False):
+        x = (x if full_logits else x[:, -1]).float()
+        return torch.cat([x @ self.W[i:i + 32768].float().T for i in range(0, self.W.shape[0], 32768)], -1)
+
+
+def make_moe(src, moe, prefix, stats, record=None, cache=None):
+    """MoE.forward that fetches only the routed experts. Streamed (download overlaps compute) unless `cache` is a
+    dict, which then keeps every fetched expert's packed weights for later calls (the MTP layers run many times)."""
+    def fetch(e):
+        if cache is not None and e in cache:
+            return e, cache[e]
+        params = {n: load(src, f"{prefix}.ffn.experts.{e}.{n}", p) for n, p in moe.experts[e].named_parameters()}
+        if cache is not None:
+            cache[e] = params
+        return e, params
+
+    def forward(x, image_mask=None):
+        shape = x.size()
+        x = x.view(-1, moe.dim)
+        weights, indices = moe.gate(x)
+        if record is not None:
+            record(indices)
+        y = torch.zeros_like(x, dtype=torch.float32)
+        hit = torch.unique(indices).tolist()
+        t0 = time.time()
+        with ThreadPoolExecutor(16) as ex:
+            for e, params in ex.map(fetch, hit):
+                exp = moe.experts[e]
+                for n, t in params.items():
+                    put(exp, n, t)
+                for lin in (exp.w1, exp.w2, exp.w3):
+                    lin.weight.scale = lin.scale
+                idx, top = torch.where(indices == e)
+                y[idx] += exp(x[idx], weights[idx, top, None])
+                release(exp)
+        stats["fetch_s"] += time.time() - t0
+        stats["experts"] += len(hit)
+        y += moe.shared_experts(x)
+        return y.type_as(x).view(shape)
+    return forward
+
+
+def mtp_accept(model, src, stats, ids, g, main_hidden, start, every):
+    """DSpark drafts (inference/model.py forward_spec, greedy) at every `every`-th position from `start`, on the main
+    model's own hidden states. Draft k counts where the text equals the main model's greedy pick at the draft's
+    position and before it (so verification would see the same context) and drafts 1..k-1 were accepted; it is
+    accepted when it equals the main model's greedy pick. Returns counted / accepted per text and draft, [C, block]."""
+    C, T = ids.shape
+    mtp, blk_n = model.mtp, model.mtp[0].block_size
+    for i, blk in enumerate(mtp):
+        materialize(src, blk, f"mtp.{i}.", skip=("ffn.experts.", "embed.", "head."))
+        blk.ffn.forward = make_moe(src, blk.ffn, f"mtp.{i}", stats, cache={})
+    with torch.inference_mode():
+        MX = mtp[0].main_norm(mtp[0].main_proj(main_hidden))                    # [C, T, d]
+    agree = (g[:, :-1] == ids[:, 1:]).numpy()                               # greedy at p == text at p+1
+    n, acc = np.zeros((C, blk_n)), np.zeros((C, blk_n))
+    for t in range(start, T - blk_n - 1, every):
+        with torch.inference_mode():
+            for blk in mtp:                                                  # the ring of main KV up to t-1
+                blk.attn(None, 0, MX[:, :t])
+            out_ids = model.forward_spec(ids[:, t + 1], main_hidden[:, t:t + 1], t)[0][:, 1:]
+        for c in range(C):
+            if not agree[c, t]:
+                continue
+            for k in range(blk_n):
+                n[c, k] += 1
+                if out_ids[c, k] != g[c, t + 1 + k]:
+                    break
+                acc[c, k] += 1
+                if not agree[c, t + 1 + k]:
+                    break
+        print(f"mtp t={t}: accepted {acc.sum(0).astype(int).tolist()} of {n.sum(0).astype(int).tolist()}", flush=True)
+    return n, acc
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=1024)
-    ap.add_argument("--layers", type=int, default=40, help="run only the first N layers (smoke test; no logits)")
+    ap.add_argument("--layers", type=int, default=40, help="run only the first N layers (smoke test)")
+    ap.add_argument("--mtp-every", type=int, default=8, help="draft at every N-th position of each text's second half")
     a = ap.parse_args()
     from transformers import AutoTokenizer
     t_start = time.time()
@@ -283,9 +366,8 @@ def main():
 
     from huggingface_hub import hf_hub_download
     cfg = json.loads(Path(hf_hub_download(REPO_ID, "inference/config.json")).read_text())
-    cfg.update(max_batch_size=C, max_seq_len=T, vision_n_layers=0, dspark_block_size=0)
+    cfg.update(max_batch_size=C, max_seq_len=T, vision_n_layers=0, temperature=0)
     args = M.ModelArgs(**cfg)
-    full = a.layers == args.n_layers
     with torch.device("meta"):
         model = M.Transformer(args, tok)
     model.engram_hash = M.NgramHashState(args, model.engram_layout, tok)       # real buffers (the meta build's are empty)
@@ -307,34 +389,8 @@ def main():
     stats = dict(fetch_s=0.0, experts=0)
     timing = []
     for L, layer in enumerate(model.layers):
-        moe = layer.ffn
-
-        def moe_forward(x, image_mask=None, moe=moe, L=L):
-            shape = x.size()
-            x = x.view(-1, moe.dim)
-            weights, indices = moe.gate(x)
-            routes[L] = indices.numpy()
-            y = torch.zeros_like(x, dtype=torch.float32)
-            hit = torch.unique(indices).tolist()
-            t0 = time.time()
-            with ThreadPoolExecutor(16) as ex:
-                fetch = lambda e: (e, {n: load(src, f"layers.{L}.ffn.experts.{e}.{n}", p)
-                                       for n, p in moe.experts[e].named_parameters()})
-                for e, params in ex.map(fetch, hit):
-                    exp = moe.experts[e]
-                    for n, t in params.items():
-                        put(exp, n, t)
-                    for lin in (exp.w1, exp.w2, exp.w3):
-                        lin.weight.scale = lin.scale
-                    idx, top = torch.where(indices == e)
-                    y[idx] += exp(x[idx], weights[idx, top, None])
-                    release(exp)
-            stats["fetch_s"] += time.time() - t0
-            stats["experts"] += len(hit)
-            y += moe.shared_experts(x)
-            return y.type_as(x).view(shape)
-        moe.forward = moe_forward
-
+        layer.ffn.forward = make_moe(src, layer.ffn, f"layers.{L}", stats,
+                                     record=lambda ix, L=L: routes.__setitem__(L, ix.numpy()))
         if layer.engram is not None:
             layer.engram.embed = EngramRows(src, f"layers.{L}.engram.embed.")
             layer.engram.register_forward_pre_hook(lambda m, i, L=L: materialize(src, m, f"layers.{L}.engram.",
@@ -356,21 +412,29 @@ def main():
         layer.register_forward_pre_hook(pre)
         layer.register_forward_hook(post)
 
-    model(ids)
+    main_hidden = model(ids)[2]
+    x = model.head.x                                                        # [C, T, d], normed
     out = dict(routes=routes.reshape(a.layers, C, T, K), chunks=np.array(chunks), ids=ids.numpy(),
-               timing=np.array(timing))
-    if full:
-        x = model.head.x                                                    # [C, T, d], normed
-        W = raw(src, "head.weight")                                         # bf16 [V, d]
-        nll = np.zeros(C)
-        for c in range(C):
-            for t0 in range(0, T - 1, 128):
-                t1 = min(t0 + 128, T - 1)
-                lg = torch.cat([x[c, t0:t1] @ W[i:i + 32768].float().T for i in range(0, W.shape[0], 32768)], -1)
-                lp = torch.log_softmax(lg, -1)
-                nll[c] -= lp[torch.arange(t1 - t0), ids[c, t0 + 1:t1 + 1]].sum().item()
-        out["nll"] = nll / (T - 1)
-        print("ppl", dict(zip(chunks, np.exp(out["nll"]).round(3).tolist())))
+               timing=np.array(timing), layers_run=a.layers)
+    # logits, perplexity and the main model's greedy picks (with fewer layers only the code path is meaningful)
+    head = Head(raw(src, "head.weight"))
+    nll, g = np.zeros(C), torch.zeros(C, T, dtype=torch.long)
+    for c in range(C):
+        for t0 in range(0, T, 128):
+            lg = head(x[c:c + 1, t0:t0 + 128], full_logits=True)[0]
+            g[c, t0:t0 + 128] = lg.argmax(-1)
+            n = min(t0 + 128, T - 1) - t0
+            lp = torch.log_softmax(lg[:n], -1)
+            nll[c] -= lp[torch.arange(n), ids[c, t0 + 1:t0 + 1 + n]].sum().item()
+    out["nll"], out["greedy"] = nll / (T - 1), g.numpy()
+    print("ppl", dict(zip(chunks, np.exp(out["nll"]).round(3).tolist())), flush=True)
+
+    if main_hidden is None:                                                 # smoke run: target layers did not run
+        main_hidden = x.repeat(1, 1, len(args.dspark_target_layer_ids))
+    for blk in model.mtp:
+        blk.embed, blk.head = model.embed, head
+    out["mtp_every"] = a.mtp_every
+    out["mtp_n"], out["mtp_acc"] = mtp_accept(model, src, stats, ids, g, main_hidden, T // 2, a.mtp_every)
     out["wall_s"] = time.time() - t_start
     (ROOT / "results").mkdir(exist_ok=True)
     np.savez_compressed(ROOT / "results" / "ds_routes.npz", **out)
@@ -446,6 +510,25 @@ def analyze():
         for (pn, name), s in seqs.items():
             cells = [simulate_cache(s, n, b, order[pn], LE) for b in budgets]
             out.append(f"| {pn} | {name} | " + " | ".join(f"{h:.1%} ({cp:.1f})" for h, cp in cells) + " |")
+    if "mtp_n" in z:
+        n, acc = z["mtp_n"], z["mtp_acc"]                                     # [C, block]
+        nb = n.shape[1]
+        rate = lambda a, b: np.where(b > 0, a / np.maximum(b, 1), 0)
+        out += ["\n### MTP: DSpark draft acceptance (greedy)\n",
+                "DeepSeek's own draft head (the 3 mtp.* layers, inference/model.py forward_spec) drafting at every "
+                f"{int(z['mtp_every'])}th position of each text's second half, on the main model's hidden states. "
+                "Draft k counts where the text equals the main model's greedy picks up to that point and drafts "
+                "1..k-1 were accepted (so verification would see the same context); it is accepted when it equals the "
+                "main model's greedy pick. 'Tokens per step' = 1 + expected accepted drafts when k drafts are verified "
+                "together.\n",
+                "| Text | " + " | ".join(f"draft {i + 1}" for i in range(nb)) + " | " +
+                " | ".join(f"tokens/step, {i + 1} drafts" for i in range(nb)) + " |", "|---|" + "---:|" * (2 * nb)]
+        for c, name in enumerate(chunks + ["all"]):
+            a_, b_ = (acc.sum(0), n.sum(0)) if name == "all" else (acc[c], n[c])
+            r = rate(a_, b_)
+            steps = [1 + sum(np.prod(r[:i + 1]) for i in range(j + 1)) for j in range(nb)]
+            out.append(f"| {name} | " + " | ".join(f"{x:.1%} (n={int(m)})" for x, m in zip(r, b_)) + " | " +
+                       " | ".join(f"{s:.2f}" for s in steps) + " |")
     out += ["\n### Experts per layer when m consecutive tokens go through together (MTP verification)\n",
             "| m tokens | unique experts per layer |", "|---:|---:|"]
     for m in (1, 2, 3, 4, 6):
