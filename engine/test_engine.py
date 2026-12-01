@@ -123,12 +123,22 @@ def main():
     c = tiny()
     w = weights(c)
     mw = mtp_weights(c)
+    # --store: the engine's cold experts come from the BFP4 store, its slot experts from the float weights (cpu_ops
+    # takes neither tiles nor BFP), so the Python side gets a host on the same BFP4 numbers and must match as tightly
+    wh = dict(w)
+    if store:
+        import loader
+        for L in range(c.num_hidden_layers):
+            for name in ("gate_up_proj", "down_proj"):
+                k = f"layers.{L}.mlp.experts.{name}"
+                wh[k] = np.stack([loader.dequant(np.asarray(m, np.float32), "bfp4") for m in w[k]])
+    H = lambda: qfn.Host(wh, c)
     rng = np.random.default_rng(1)
     steps = [int(t) for t in rng.integers(0, c.vocab_size, 40)]
     prompt, n, k, pre = steps[:12], 24, 2, 27
     slots, budget, n_card, n_gpu = c.num_hidden_layers * c.num_experts * 3 // 10, 4, 24, 14
     kw = dict(dense_fmt="f32", expert_fmt="f32", max_t=256)
-    mk = lambda: qfn.Card(Torch(), w, c, qfn.Host(w, c), slots=slots, budget=budget, **kw)
+    mk = lambda: qfn.Card(Torch(), w, c, H(), slots=slots, budget=budget, **kw)
     py = mk()
     want = np.stack([py.o.get(py.step(t))[0] for t in steps])
     greedy = mk()
@@ -142,11 +152,11 @@ def main():
     spec = {}
     for name, v in (("out_mtp.txt", None), ("out_mtp_vocab.txt", vocab)):
         card = mk()
-        out = card.generate(prompt, n, qfn.MTPDrafter(Torch(), mw, c, qfn.Host(w, c), vocab=v, slots=slots, budget=budget, **kw), k)
+        out = card.generate(prompt, n, qfn.MTPDrafter(Torch(), mw, c, H(), vocab=v, slots=slots, budget=budget, **kw), k)
         spec[name] = (out, card.steps)
     want_tp = []
     for f in (0.5, 0.3):
-        two = tp.TP(Torch(), Torch(), w, c, qfn.Host(w, c), f=f, n_card=n_card, n_gpu=n_gpu, budget=budget, **kw)
+        two = tp.TP(Torch(), Torch(), w, c, H(), f=f, n_card=n_card, n_gpu=n_gpu, budget=budget, **kw)
         rows = []
         for t in steps:
             rows.append(two.o.get(two.verify([t]))[0])
@@ -183,13 +193,13 @@ def main():
         got_tp = [np.fromfile(D / f"out_tp{i}.bin", np.float32).reshape(len(steps), -1) for i in range(2)]
         tp_mtp, _ = tokens(D / "out_tp_mtp.txt")
 
-    if store:                                       # cold experts in BFP4 (Python's are float): close, not equal
-        errs = np.abs(got - want).max(1) / np.abs(want).max(1)
-        print(f"C++ engine, cold experts from the BFP4 store, vs the float Python card code: median relative error "
-              f"{np.median(errs):.1e}, max {errs.max():.1e}")
-        assert np.median(errs) < 0.1, errs
-        return
-    checks = [
+    checks = []
+    if store:                                       # the store must really be read: float experts would differ
+        f = qfn.Card(Torch(), w, c, qfn.Host(w, c), slots=slots, budget=budget, **kw)
+        e = rel(got, np.stack([f.o.get(f.step(t))[0] for t in steps]))
+        checks.append((f"0. --store: the engine's steps differ from all-float experts (max relative {e:.1e}), "
+                       "so its cold experts came from the BFP4 store", e > 1e-3))
+    checks += [
         (f"1. steps: max relative error {rel(got, want):.1e} (Python slot hits {py.hits}/{py.lookups})", rel(got, want) < 1e-4),
         (f"2. greedy tokens equal: {toks == truth}", toks == truth),
         (f"3. prefill ({pre} tokens in one pass) then steps: max relative error {rel(got_pre, want_pre):.1e}",
@@ -204,7 +214,7 @@ def main():
         checks.append((f"5. card + GPU split {f:.0%}: max relative error vs Python's split {e:.1e}, vs one device "
                        f"{rel(got_tp[i], want):.1e}", e < 1e-4))
     checks.append((f"5. speculative (MTP) on the split == greedy: {tp_mtp == truth}", tp_mtp == truth))
-    if hf:
+    if hf and not store:                            # the snapshot case reads float experts: checked by the plain run
         e = rel(got_hf, want)
         checks.append((f"6. from a Hugging Face snapshot (safetensors, sharded table, rebuilt N-gram sizes): max "
                        f"relative error {e:.1e}; MTP == greedy {hf_mtp == truth}", e < 1e-4 and hf_mtp == truth))
