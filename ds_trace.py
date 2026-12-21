@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1-Flash-1017's real forward pass on a 16 GB GitHub runner, streaming the 510 GB checkpoint: routing trace.
+"""DeepSeek-V4.1-Flash-1214's real forward pass on a 16 GB GitHub runner, streaming the 510 GB checkpoint: routing trace.
 
     python ds_trace.py [--tokens 1024] [--layers 40]     # -> results/ds_routes.npz, then analyze() -> results/ds_trace.md
     python ds_trace.py analyze
@@ -14,6 +14,7 @@ each token uses at each layer, and how often a placement / adaptive cache of a g
 """
 import argparse
 import json
+import os
 import sys
 import time
 import types
@@ -27,7 +28,7 @@ import loader
 from loader import Source
 from trace import rows, simulate_cache
 
-REPO_ID = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+REPO_ID = os.environ.get("DS_REPO", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
 loader.REPO = f"https://huggingface.co/{REPO_ID}/resolve/main/"
 ROOT = Path(__file__).parent
 E, K = 384, 6
@@ -250,6 +251,39 @@ class Capture(torch.nn.Module):
         return x[:, -1, :8]
 
 
+RAW = "https://raw.githubusercontent.com/"
+# text sets for parallel runs. base = the three texts of the 1017 run; fresh = written in December 2026, after training
+SETS = {"code": [("py_argparse", "python/cpython/v3.12.0/Lib/argparse.py", 20000),
+                 ("c_redis", "redis/redis/7.2.0/src/t_zset.c", 30000),
+                 ("ts_vscode", "microsoft/vscode/1.90.0/src/vs/base/common/async.ts", 5000)],
+        "fresh": [("ko_homelab", "bmk-keyeast/deepseek-homelab/43d4bb9/docs/03-engine.md", 3000),
+                  ("en_tuff", "bmk-keyeast/tuff/3546753/README.md", 2000),
+                  ("py_tuff", "bmk-keyeast/tuff/3546753/ds_trace.py", 9000)]}
+
+
+def set_texts(tok, T, which):
+    import urllib.request
+    from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
+    if which in SETS:
+        src = {n: urllib.request.urlopen(RAW + u, timeout=60).read().decode("utf-8")[o:] for n, u, o in SETS[which]}
+    else:                                                       # "chat": instructions, math, other Korean articles
+        chat = pq.read_table(hf_hub_download("HuggingFaceH4/no_robots", "data/test-00000-of-00001.parquet",
+                                             repo_type="dataset")).to_pylist()
+        gsm = pq.read_table(hf_hub_download("openai/gsm8k", "main/test-00000-of-00001.parquet",
+                                            repo_type="dataset")).to_pylist()
+        p = hf_hub_download("wikimedia/wikipedia", "20231101.ko/train-00000-of-00003.parquet", repo_type="dataset")
+        ko = pq.ParquetFile(p).read_row_group(0, columns=["text"]).column("text").to_pylist()
+        src = {"en_chat": "\n\n".join(f"{m['role']}: {m['content']}" for r in chat for m in r["messages"]),
+               "en_math": "\n\n".join(r["question"] + "\n" + r["answer"] for r in gsm),
+               "ko_wiki2": "\n\n".join(ko[len(ko) // 2:])}
+    out = {}
+    for name, text in src.items():
+        out[name] = [tok.bos_token_id] + tok(text[:T * 12], add_special_tokens=False)["input_ids"][:T - 1]
+        assert len(out[name]) == T, (name, len(out[name]))
+    return out
+
+
 def texts(tok, T, code):
     from huggingface_hub import hf_hub_download
     import pyarrow.parquet as pq
@@ -352,6 +386,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=1024)
     ap.add_argument("--layers", type=int, default=40, help="run only the first N layers (smoke test)")
     ap.add_argument("--mtp-every", type=int, default=8, help="draft at every N-th position of each text's second half")
+    ap.add_argument("--set", default="base", choices=["base", "code", "fresh", "chat"])
     a = ap.parse_args()
     from transformers import AutoTokenizer
     t_start = time.time()
@@ -359,7 +394,8 @@ def main():
     M, ref_dir = import_reference()
     tok = AutoTokenizer.from_pretrained(REPO_ID)
     src = Source("hf")
-    data = texts(tok, a.tokens, (ref_dir / "model.py").read_text(encoding="utf-8"))
+    data = (texts(tok, a.tokens, (ref_dir / "model.py").read_text(encoding="utf-8")) if a.set == "base"
+            else set_texts(tok, a.tokens, a.set))
     chunks, T = list(data), a.tokens
     C = len(chunks)
     ids = torch.tensor([data[c] for c in chunks])
@@ -463,7 +499,7 @@ def analyze():
         on[o[:n]] = True
         return on[x].mean()
 
-    out = ["## DeepSeek-V4.1-Flash-1017 forward pass, streamed from the checkpoint\n",
+    out = [f"## {REPO_ID.split('/')[-1]} forward pass, streamed from the checkpoint\n",
            f"{T} tokens of each text ({', '.join(chunks)}), {L} layers, DeepSeek's reference model.py on CPU (fp32 "
            f"activations, the checkpoint's FP8/FP4 weights). Wall time {float(z['wall_s']) / 60:.0f} min on a GitHub "
            "runner.\n"]
