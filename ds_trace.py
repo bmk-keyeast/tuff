@@ -316,10 +316,13 @@ def make_moe(src, moe, prefix, stats, record=None, cache=None):
     dict, which then keeps every fetched expert's packed weights for later calls (the MTP layers run many times)."""
     def fetch(e):
         if cache is not None and e in cache:
+            cache[e] = cache.pop(e)                              # most recently used last
             return e, cache[e]
         params = {n: load(src, f"{prefix}.ffn.experts.{e}.{n}", p) for n, p in moe.experts[e].named_parameters()}
         if cache is not None:
             cache[e] = params
+            while len(cache) > 128:                              # ~1.3 GB per MTP layer; unbounded ran out of RAM
+                cache.pop(next(iter(cache)))
         return e, params
 
     def forward(x, image_mask=None):

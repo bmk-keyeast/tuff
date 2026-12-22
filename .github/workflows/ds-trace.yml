@@ -6,6 +6,7 @@ on:
     inputs:
       tokens: { description: "tokens per text", default: "1024" }
       layers: { description: "decoder layers to run (40 = full model + analysis)", default: "40" }
+      sets: { description: "text sets, JSON list", default: '["base","code","fresh","chat"]' }
 
 permissions:
   contents: read
@@ -17,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [base, code, fresh, chat]
+        set: ${{ fromJSON(inputs.sets) }}
     steps:
       - uses: actions/checkout@v4
       - run: |
