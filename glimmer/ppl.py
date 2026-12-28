@@ -90,9 +90,12 @@ def bfp(w, mb, choose=False):
 
 def quantized(t, fmt, name):
     if fmt == "bf16" or t["bf16"].ndim == 1:
-        return t["bf16"] if fmt in ("bf16", "bfp4", "bfp4x", "bfp8") or "q" not in t else t["q"]
+        return t["bf16"] if fmt in OWN or "q" not in t else t["q"]
     if fmt in ("bfp4", "bfp4x", "bfp8"):
         return bfp(t["bf16"], 7 if fmt == "bfp8" else 3, fmt == "bfp4x")
+    if fmt in ("mix", "mixd", "mixh"):                                   # bfp8 where it buys most, bfp4 elsewhere
+        wide = "self_attn" in name or (fmt == "mixd" and "down" in name) or (fmt == "mixh" and name == "lm_head")
+        return bfp(t["bf16"], 7 if wide else 3, not wide)
     c = t["codes"].float()
     s, o = t["scale"].repeat_interleave(256, 1), t["offset"].repeat_interleave(256, 1)
     if fmt == "qcode4":                                                  # signed codes fit bfp4's -7..7 but for one end
@@ -107,6 +110,9 @@ def quantized(t, fmt, name):
     if fmt == "qbfp8" or (fmt == "qmix" and "self_attn" in name):
         return bfp(w, 7)
     return bfp(w, 3, fmt in ("qbfp4x", "qmix"))
+
+
+OWN = ("bf16", "bfp4", "bfp4x", "bfp8", "mix", "mixd", "mixh")                # made from the bf16 checkpoint
 
 
 def texts(tok, T):
@@ -151,7 +157,7 @@ def main():
     t = load(["embed_tokens"])["embed_tokens"]
     x = {}
     for f in fmts:                                                       # embeddings stay on the host: exact for each model
-        q = f if f in ("bf16", "bfp4", "bfp4x", "bfp8") else "int4"
+        q = f if f in OWN else "int4"
         x[f] = [gref.rms(quantized(widen(t, i), "bf16" if q != "int4" else q, "embed_tokens"), c["rms_norm_eps"]) for i in ids]
     del t
     mods = ["self_attn." + n + "_proj" for n in ("q", "k", "v", "gate", "o")] + ["mlp." + n + "_proj" for n in ("gate", "up", "down")] + \

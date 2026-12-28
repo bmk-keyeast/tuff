@@ -7,6 +7,7 @@ on:
     inputs:
       what: { description: "all, ppl or accept", default: "all" }
       tokens: { description: "ppl: tokens per text", default: "512" }
+      formats: { description: "ppl: a job per entry", default: '["bf16,int4,qbfp4x", "bf16,bfp4,bfp4x", "bf16,qcode4,qmix", "bf16,qbfp4,qbfp8", "bf16,mix,mixd"]' }
 
 permissions:
   contents: read
@@ -19,20 +20,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { tag: a, formats: "bf16,int4,qbfp4x" }
-          - { tag: b, formats: "bf16,bfp4,bfp4x" }
-          - { tag: c, formats: "bf16,qcode4,qmix" }
-          - { tag: d, formats: "bf16,qbfp4,qbfp8" }
+        formats: ${{ fromJSON(inputs.formats) }}
     steps:
       - uses: actions/checkout@v4
       - run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           pip install -q "transformers==5.27.1" numpy pyarrow
       - run: python glimmer/gref.py
-      - run: python -u glimmer/ppl.py --formats "${{ matrix.formats }}" --tokens "${{ inputs.tokens }}" --tag ${{ matrix.tag }}
+      - run: python -u glimmer/ppl.py --formats "${{ matrix.formats }}" --tokens "${{ inputs.tokens }}" --tag "${{ matrix.formats }}"
       - uses: actions/upload-artifact@v4
-        with: { name: "ppl-${{ matrix.tag }}", path: "results/glimmer_ppl.*.json" }
+        with: { name: "ppl-${{ matrix.formats }}", path: "results/glimmer_ppl.*.json" }
 
   accept:
     if: inputs.what != 'ppl'
