@@ -91,7 +91,7 @@ static void linear(int in, int out, int xc, int yc, int r, int bw) {
     Tensor X = put(x, Shape({1, 1, 32, (uint32_t)in}), DataType::BFLOAT16, ws(xc, in / 32));
     ttnn::operations::matmul::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc;
     pc.in0_block_w = bw, pc.per_core_M = 1, pc.per_core_N = N / 32 / yc, pc.num_workers_per_dram_bank = r, pc.use_multicore_pipeline = true;
-    for (auto [f, fp32] : {std::pair{MathFidelity::LoFi, false}, {MathFidelity::HiFi2, false}, {MathFidelity::HiFi2, true}}) {
+    for (auto [f, fp32] : {std::pair{MathFidelity::LoFi, false}, {MathFidelity::HiFi2, false}, {MathFidelity::HiFi2, true}, {MathFidelity::LoFi, true}}) {
         Tensor Y = ttnn::linear(X, W, std::nullopt, false, false, ws(yc, N / 32), DataType::BFLOAT16, pc, std::nullopt, ck(f, fp32, true));
         V y = Y.to_vector<float>(), want = host_linear(x, wt, 32, in, out), got((size_t)32 * out);
         for (int t = 0; t < 32; t++) std::copy_n(&y[(size_t)t * N], out, &got[(size_t)t * out]);
@@ -121,7 +121,6 @@ int main(int argc, char** argv) {
     T("linear_o", [] { linear(4096, 6656, 16, 16, 3, 8); });
     T("linear_qkvg", [] { linear(6656, 8704, 16, 16, 3, 8); });
 
-    T("linear_fc", [] { linear(33280, 6656, 80, 16, 3, 8); });
     T("head", [] {                                                       // 6656 -> 202048, then the best 64 of every row
         const int in = 6656, out = 202048, P = 997, N = (out + 255) / 256 * 256, yc = 80;
         V x = rnd((size_t)32 * in, 1, 1), w = rnd((size_t)P * in, 0.02, 2);
@@ -131,9 +130,9 @@ int main(int argc, char** argv) {
         });
         Tensor W = Tensor(HostBuffer(std::move(tiles)), spec(Shape({1, 1, (uint32_t)in, (uint32_t)N}), DataType::BFLOAT4_B, Layout::TILE, dram_ws(in, N))).to_device(dev.get(), dram_ws(in, N));
         ttnn::operations::matmul::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc;
-        pc.in0_block_w = 8, pc.per_core_M = 1, pc.per_core_N = N / 32 / yc, pc.num_workers_per_dram_bank = 3, pc.use_multicore_pipeline = true;
+        pc.in0_block_w = 4, pc.per_core_M = 1, pc.per_core_N = N / 32 / yc, pc.num_workers_per_dram_bank = 3, pc.use_multicore_pipeline = true;
         Tensor Y = ttnn::linear(put(x, Shape({1, 1, 32, (uint32_t)in}), DataType::BFLOAT16, ws(16, in / 32)), W, std::nullopt, false, false, ws(yc, N / 32), DataType::BFLOAT16, pc,
-                                std::nullopt, ck(MathFidelity::LoFi, false, true));
+                                std::nullopt, ck(MathFidelity::LoFi, true, true));
         V y = Y.to_vector<float>(), want((size_t)32 * out), got(want.size()), small = host_linear(x, w, 32, in, P);
         for (int t = 0; t < 32; t++) for (int o = 0; o < out; o++) want[(size_t)t * out + o] = small[(size_t)t * P + o % P] * gain(o), got[(size_t)t * out + o] = y[(size_t)t * N + o];
         printf("  relative error %.4f (about 0.11 is the weight format)\n", rel(got, want));
@@ -184,6 +183,8 @@ int main(int argc, char** argv) {
         Tensor WR = Tensor::from_vector(w, spec(Shape({1, 1, (uint32_t)d / 32, 32}), DataType::BFLOAT16, Layout::ROW_MAJOR, DRAM), dev.get());
         Tensor Y = ttnn::rms_norm(X, 1e-5, WR, std::nullopt, std::nullopt, X.memory_config(), pc, ck(MathFidelity::HiFi2));
         printf("  sharded, stick weight: relative error %.5f\n", rel(Y.to_vector<float>(), want));
+        Y = ttnn::rms_norm(X, 1e-5, WR, std::nullopt, std::nullopt, X.memory_config(), pc, ck(MathFidelity::HiFi2, true));
+        printf("  the same in fp32: relative error %.5f\n", rel(Y.to_vector<float>(), want));
     });
 
     T("rope", [] {

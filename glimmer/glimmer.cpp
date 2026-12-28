@@ -21,7 +21,6 @@
 #include <tt-metalium/work_split.hpp>
 #include <ttnn/device.hpp>
 #include <ttnn/operations/core/to_memory_config/to_memory_config_op.hpp>
-#include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/repeat/repeat.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -55,7 +54,7 @@ static Shape sh(int a, int b, int c, int d) { return Shape({(U32)a, (U32)b, (U32
 
 // ---------------------------------------------------------------- the card
 struct Mat { Tensor w; int in = 0, N = 0, bits = 4; };                    // W^T [in, N], N = outputs padded to the banks
-struct Part { const Snapshot* s; std::string name; int rope = 0; };       // rows of a product; rope: head size to reorder by
+struct Part { const Snapshot* s; std::string name; int rope = 0, col = 0, cols = 0; };   // rows of a product; rope: head size to reorder by; cols: only these
 
 // row i of a head-structured projection in the card's order: rotary pairs side by side (Hugging Face: half a head apart)
 static int rope_row(int i, int hd) { return i / hd * hd + (i % 2 ? hd / 2 : 0) + i % hd / 2; }
@@ -114,17 +113,23 @@ struct Card {
         std::vector<int> start{0};
         for (auto& p : parts) {
             const auto s = p.s->shape(p.name);
-            m.in = (int)s[1];
+            m.in = p.cols ? p.cols : (int)s[1];
             start.push_back(start.back() + (int)s[0]);
         }
         const int pad = 32 * banks;
         m.bits = bits, m.N = (start.back() + pad - 1) / pad * pad;
         auto tiles = pack_tiles(start.back(), m.in, m.N, bits - 1, true, [&](int r, int n, float* d) {
+            V whole;
             for (int i = r; i < r + n; i++, d += m.in) {
                 size_t p = 0;
                 while (i >= start[p + 1]) p++;
                 const int k = i - start[p];
-                parts[p].s->rows(parts[p].name, parts[p].rope ? rope_row(k, parts[p].rope) : k, 1, d);
+                const Part& q = parts[p];
+                if (q.cols) {
+                    whole.resize(q.s->shape(q.name)[1]);
+                    q.s->rows(q.name, k, 1, whole.data());
+                    std::copy_n(&whole[q.col], q.cols, d);
+                } else q.s->rows(q.name, q.rope ? rope_row(k, q.rope) : k, 1, d);
             }
         });
         const MemoryConfig mc(TensorMemoryLayout::WIDTH_SHARDED, BufferType::DRAM,
@@ -141,11 +146,11 @@ struct Card {
     }
     Tensor linear(const Tensor& x, const Mat& m) const {                 // x [32, in] sharded -> [32, N] sharded
         ttnn::operations::matmul::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc;
-        pc.in0_block_w = m.in / 32 % 8 ? 1 : 8;
+        pc.in0_block_w = m.N > 32768 ? 4 : 8;                            // the head's outputs already take most of L1
         pc.per_core_M = 1, pc.per_core_N = m.N / 32 / cores(m.N / 32);
         pc.num_workers_per_dram_bank = 3, pc.use_multicore_pipeline = true;
         return ttnn::linear(x, m.w, std::nullopt, false, false, ws(m.N), BF16, pc, std::nullopt,
-                            ck(m.bits == 4 ? MathFidelity::LoFi : MathFidelity::HiFi2, true));
+                            ck(m.bits == 4 ? MathFidelity::LoFi : MathFidelity::HiFi2, true, true));   // fp32: all of K in Dest, no accumulator in L1
     }
     Tensor matmul(const Tensor& a, const Tensor& b) const {              // small helpers: row maps, group expansion
         return ttnn::operations::matmul::matmul(a, b, false, false, L1, BF16, std::nullopt, std::nullopt, ck(MathFidelity::HiFi2));
@@ -156,7 +161,7 @@ struct Card {
         ttnn::prim::LayerNormShardedMultiCoreProgramConfig pc;
         pc.compute_with_storage_grid_size = CoreCoord(std::min<size_t>(c, grid.x), (c + grid.x - 1) / grid.x);
         pc.subblock_w = 1, pc.block_h = 1, pc.block_w = d / 32 / c, pc.inplace = false;
-        return ttnn::rms_norm(x, eps, w, std::nullopt, std::nullopt, x.memory_config(), pc, ck(MathFidelity::HiFi2));
+        return ttnn::rms_norm(x, eps, w, std::nullopt, std::nullopt, x.memory_config(), pc, ck(MathFidelity::HiFi2, false, true));
     }
     Tensor norm_weight(const Snapshot& s, const std::string& n, float plus) {
         V v = s.all(n);
@@ -165,7 +170,7 @@ struct Card {
     }
     // weightless RMS norm of every row of [1, 1, rows, hd]
     static Tensor row_norm(const Tensor& x, float eps) {
-        return ttnn::rms_norm(x, eps, std::nullopt, std::nullopt, std::nullopt, L1, std::nullopt, ck(MathFidelity::HiFi2));
+        return ttnn::rms_norm(x, eps, std::nullopt, std::nullopt, std::nullopt, L1, std::nullopt, ck(MathFidelity::HiFi2, false, true));
     }
     static Tensor view(const Tensor& x, Shape s) { return ttnn::experimental::view(x, s); }
     static Tensor l1(const Tensor& x) { return ttnn::to_memory_config(x, L1); }
@@ -257,7 +262,8 @@ struct Engine {
     int block = 1, mask_id = 0, dwindow = 0, groups = 0, cand = 0, rank = 0;
     float deps = 0;
     Tensor fnorm, dnorm, hnorm, trans, dkw, expand, stack2, merge2;
-    Mat lm, fc, dkv, hproj;
+    Mat lm, dkv, hproj;
+    std::vector<Mat> fc;                                                  // a part per tap
     std::unique_ptr<Slots> slots;
     int nc;                                                               // caches: local, global, drafter
 
@@ -349,7 +355,7 @@ struct Engine {
         block = f["block_size"].i(), mask_id = f["mask_token_id"].i(), cand = f["selector_top_k"].i(), rank = f["selector_rank"].i();
         groups = d / f["conv_group_size"].i();
         for (auto& x : f["target_layer_ids"].arr) taps.push_back(x.i());
-        fc = card.matrix({{ds.get(), "fc"}}, opt.bits);
+        for (size_t i = 0; i < taps.size(); i++) fc.push_back(card.matrix({{ds.get(), "fc", 0, (int)i * d, d}}, opt.bits));
         hnorm = card.norm_weight(*ds, "hidden_norm", 0), dnorm = card.norm_weight(*ds, "norm", 0);
         hproj = card.matrix({{ds.get(), "candidate_selector.hidden_projection"}}, 8);
         std::vector<Part> kv;
@@ -419,7 +425,8 @@ struct Engine {
         Tensor x = ttnn::to_memory_config(emb, card.ws(d));
         const RopeIn r{Card::tile(rp.cos, H + KV), Card::tile(rp.sin, H + KV)};
         const Tensor m[2] = {Card::tile(mask[0], H / KV), Card::tile(mask[1], H / KV)};
-        std::vector<Tensor> tap;
+        std::optional<Tensor> tap;
+        size_t nt = 0;
         for (size_t l = 0; l < layers.size(); l++) {
             Layer& y = layers[l];
             {
@@ -434,12 +441,12 @@ struct Engine {
                 x = ttnn::add(x, card.norm(o, y.n2, post_eps), BF16, x.memory_config());
             }
             x = ttnn::add(x, card.norm(mlp(card.norm(x, y.n3, eps), y.gate, y.up, y.down), y.n4, post_eps), BF16, x.memory_config());
-            if (std::count(taps.begin(), taps.end(), (int)l)) tap.push_back(Card::l1(x));
+            if (nt < taps.size() && taps[nt] == (int)l) {                 // fc of the concatenated taps, one tap at a time
+                Tensor f = card.linear(x, fc[nt++]);
+                tap = tap ? ttnn::add(*tap, f, BF16, f.memory_config()) : f;
+            }
         }
-        if (!tap.empty()) {
-            Tensor all = tap.size() > 1 ? ttnn::concat(tap, 3, L1) : tap[0];
-            hidden = card.norm(card.linear(ttnn::to_memory_config(all, card.ws(d * (int)tap.size())), fc), hnorm, deps);
-        }
+        if (tap) hidden = card.norm(*tap, hnorm, deps);
         xf = card.norm(x, fnorm, eps);
     }
     std::vector<Tensor> head(const Tensor& x) {                           // the TOPK largest products with the LM head per row
