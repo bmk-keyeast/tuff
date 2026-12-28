@@ -90,6 +90,7 @@ def main():
     ap.add_argument("--sim", action="store_true")
     ap.add_argument("--forced", action="store_true")
     ap.add_argument("--no-draft", action="store_true")
+    ap.add_argument("--turns", action="store_true", help="only: a conversation in three turns == its tokens as one prompt")
     ap.add_argument("-n", type=int, default=40)
     ap.add_argument("--prompt", type=int, default=90)
     a = ap.parse_args()
@@ -114,14 +115,23 @@ def main():
             lambda n: dw[n].float(), dc, lambda i: w["embed_tokens"][torch.as_tensor(i)], head))
         prompt = torch.randint(3, 500, (a.prompt,), generator=torch.Generator().manual_seed(3)).tolist()
 
-        def engine(*more):
-            cmd = [a.engine, "--model", str(tmp / "t"), "--ids", " ".join(map(str, prompt)), "-n", str(a.n), "--ctx", "512", "--log", str(tmp / "log")]
-            out = subprocess.run(cmd + ["--sim"] * a.sim + list(more), stdout=subprocess.PIPE, text=True)
+        def engine(*more, turns=(prompt,), n=a.n):
+            cmd = [a.engine, "--model", str(tmp / "t"), "-n", str(n), "--ctx", "512", "--log", str(tmp / "log")] + ["--sim"] * a.sim + list(more)
+            out = subprocess.run(cmd, input="".join(" ".join(map(str, t)) + "\n" for t in turns), stdout=subprocess.PIPE, text=True)
             print("engine exit code", out.returncode, flush=True)
             assert out.returncode == 0
-            return [int(x) for x in [s for s in out.stdout.splitlines() if s.strip() and s.replace(" ", "").isdigit()][-1].split()]    # ttsim prints too
+            lines = [[int(x) for x in s.split()] for s in out.stdout.splitlines() if s.strip() and s.replace(" ", "").isdigit()]       # ttsim prints too
+            return lines if len(turns) > 1 else lines[-1]
 
         draft = [] if a.no_draft else ["--draft", str(tmp / "d")]
+        if a.turns:
+            parts = [prompt[:37], prompt[37:50], prompt[50:]]
+            said = engine(*draft, turns=parts, n=6)
+            whole = sum((p + s for p, s in zip(parts, said[:2])), []) + parts[2]
+            one = engine(*draft, turns=[whole], n=6)
+            print("turns:", said, "as one prompt:", one)
+            assert [len(s) for s in said] == [6] * 3 and said[2] == one
+            return
         if a.forced:
             text = torch.randint(3, 500, (a.n,), generator=torch.Generator().manual_seed(4)).tolist()
             draft += ["--force", " ".join(map(str, text))]
