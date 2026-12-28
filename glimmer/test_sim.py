@@ -23,6 +23,8 @@ import gref  # noqa: E402
 
 def bfp(w, mb):
     """W [out, in] as tiles.h stores it: blocks of 16 outputs, the better of two exponents"""
+    if len(w) > 4096:
+        return torch.cat([bfp(x, mb) for x in w.split(4096)])
     x = F.pad(w, (0, 0, 0, -len(w) % 16)).reshape(-1, 16, w.shape[1])
     a = x.abs().amax(1)
     e = torch.frexp(torch.where(a > 0, a, torch.ones_like(a)))[1] - 1
@@ -50,6 +52,8 @@ def on_card(name, w, hd):
 
 def int4(w):
     """-> (packed, scale, offset) and the values they stand for"""
+    if len(w) > 4096:
+        return [torch.cat(x) for x in zip(*(int4(x) for x in w.split(4096)))]
     N, K = w.shape
     g = w.reshape(N, K // 256, 256)
     lo, hi = g.amin(-1, keepdim=True), g.amax(-1, keepdim=True)
@@ -61,20 +65,22 @@ def int4(w):
     return q[:, ::2] | q[:, 1::2] << 4, s[..., 0], o[..., 0], v
 
 
-def save(path, cfg, w, prefix, packed):
-    """w is changed to what the file holds"""
+def save(path, cfg, w, prefix, packed, hd):
+    """empties w -> the weights the card computes with, large ones as bf16 rounded to nothing worse than the file"""
     from safetensors.torch import save_file
-    t = {}
+    t, held = {}, {}
     for n in list(w):
-        full = n if n == "lm_head" else prefix + n
-        if packed(n, w[n]):
-            t[full + ".weight_packed"], t[full + ".weight_scale"], t[full + ".weight_offset"], w[n] = int4(w[n])
+        full, x = n if n == "lm_head" else prefix + n, w.pop(n)
+        if packed(n, x):
+            t[full + ".weight_packed"], t[full + ".weight_scale"], t[full + ".weight_offset"], x = int4(x)
         else:
-            t[full + ("" if "codebook" in n or "base_kernel" in n else ".weight")] = w[n].bfloat16().contiguous() if w[n].numel() > 1 << 22 else w[n].contiguous()
-            w[n] = w[n].bfloat16().float() if w[n].numel() > 1 << 22 else w[n]
+            t[full + ("" if "codebook" in n or "base_kernel" in n else ".weight")] = x.contiguous()
+        x = on_card(n, x, hd)
+        held[n] = x.bfloat16() if x.numel() > 1 << 24 and "embed" not in n else x                    # exact: 3 mantissa bits
     path.mkdir()
     save_file(t, str(path / "model.safetensors"))
     (path / "config.json").write_text(json.dumps(cfg))
+    return held
 
 
 def main():
@@ -92,22 +98,20 @@ def main():
         c.update(hidden_size=512, intermediate_size=1024, vocab_size=2048)
         dc = gref.tiny_draft_config(c)
     else:
-        c.update(hidden_size=6656, intermediate_size=19968, vocab_size=202048, num_hidden_layers=2, num_attention_heads=32, head_dim=128,
+        c.update(hidden_size=6656, intermediate_size=19968, vocab_size=50512, num_hidden_layers=2, num_attention_heads=32, head_dim=128,
                  sliding_window=2048, layer_types=["sliding_attention", "full_attention"], layer_rope_theta=[500000.0, 0])
         dc = gref.tiny_draft_config(c, 1)
         dc.update(num_attention_heads=32, num_key_value_heads=8, head_dim=128, sliding_window=2048)
         dc["dflash_config"].update(block_size=16, target_layer_ids=[0, 1], selector_rank=256, selector_top_k=16)
-    w, dw = gref.tiny_weights(c), gref.tiny_draft_weights(dc)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         big = a.size == "real"
         pack = lambda n, x: x.ndim == 2 and x.shape[1] % 256 == 0 and "codebook" not in n and "conv" not in n and "hidden_proj" not in n and (big or "down" in n or "embed" in n)
-        save(tmp / "t", dict(text_config=c), w, "model.language_model.", pack)
-        save(tmp / "d", dc, dw, "", pack)
-        w = {n: on_card(n, x, c["head_dim"]) for n, x in w.items()}
-        dw = {n: on_card(n, x, dc["head_dim"]) for n, x in dw.items()}
-        mk = lambda: (gref.Target(w.__getitem__, c), None if a.no_draft else gref.Drafter(
-            dw.__getitem__, dc, lambda i: w["embed_tokens"][torch.as_tensor(i)], lambda h: F.linear(h, w["lm_head"])))
+        w = save(tmp / "t", dict(text_config=c), gref.tiny_weights(c), "model.language_model.", pack, c["head_dim"])
+        dw = save(tmp / "d", dc, gref.tiny_draft_weights(dc), "", pack, dc["head_dim"])
+        head = lambda h: torch.cat([F.linear(h, x.float()) for x in w["lm_head"].split(8192)], -1)
+        mk = lambda: (gref.Target(lambda n: w[n].float(), c), None if a.no_draft else gref.Drafter(
+            lambda n: dw[n].float(), dc, lambda i: w["embed_tokens"][torch.as_tensor(i)], head))
         prompt = torch.randint(3, 500, (a.prompt,), generator=torch.Generator().manual_seed(3)).tolist()
         cmd = [a.engine, "--model", str(tmp / "t"), "--ids", " ".join(map(str, prompt)), "-n", str(a.n), "--ctx", "512", "--log", str(tmp / "log")]
         cmd += ["--sim"] * a.sim + ([] if a.no_draft else ["--draft", str(tmp / "d")])
@@ -118,11 +122,11 @@ def main():
         out = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
         print("engine exit code", out.returncode, flush=True)
         assert out.returncode == 0
-        got = [int(x) for x in out.stdout.split()]
+        got = [int(x) for x in [s for s in out.stdout.splitlines() if s.strip() and s.replace(' ', '').isdigit()][-1].split()]    # ttsim prints too
         log = [json.loads(x) for x in (tmp / "log").read_text().splitlines()]
     t, d = mk()
     taps = dc["dflash_config"]["target_layer_ids"] if d else ()
-    z = lambda x: F.linear(gref.rms(x, c["rms_norm_eps"]) * w["norm"], w["lm_head"])
+    z = lambda x: head(gref.rms(x, c["rms_norm_eps"]) * w["norm"])
     x, hid = t.verify(prompt, taps)
     t.commit(len(prompt))
     if d:

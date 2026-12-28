@@ -121,6 +121,29 @@ int main(int argc, char** argv) {
     T("linear_o", [] { linear(4096, 6656, 16, 16, 3, 8); });
     T("linear_qkvg", [] { linear(6656, 8704, 16, 16, 3, 8); });
 
+    T("linear_fc", [] { linear(33280, 6656, 80, 16, 3, 8); });
+    T("head", [] {                                                       // 6656 -> 202048, then the best 64 of every row
+        const int in = 6656, out = 202048, P = 997, N = (out + 255) / 256 * 256, yc = 80;
+        V x = rnd((size_t)32 * in, 1, 1), w = rnd((size_t)P * in, 0.02, 2);
+        auto gain = [](int r) { return 0.5f + (float)((r * 7919LL) % out) / out; };                    // row r = gain(r) * w[r % P]
+        auto tiles = glimmer::pack_tiles(out, in, N, 3, true, [&](int r0, int n, float* d) {
+            for (int r = r0; r < r0 + n; r++) for (int j = 0; j < in; j++) *d++ = gain(r) * w[(size_t)(r % P) * in + j];
+        });
+        Tensor W = Tensor(HostBuffer(std::move(tiles)), spec(Shape({1, 1, (uint32_t)in, (uint32_t)N}), DataType::BFLOAT4_B, Layout::TILE, dram_ws(in, N))).to_device(dev.get(), dram_ws(in, N));
+        ttnn::operations::matmul::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc;
+        pc.in0_block_w = 8, pc.per_core_M = 1, pc.per_core_N = N / 32 / yc, pc.num_workers_per_dram_bank = 3, pc.use_multicore_pipeline = true;
+        Tensor Y = ttnn::linear(put(x, Shape({1, 1, 32, (uint32_t)in}), DataType::BFLOAT16, ws(16, in / 32)), W, std::nullopt, false, false, ws(yc, N / 32), DataType::BFLOAT16, pc,
+                                std::nullopt, ck(MathFidelity::LoFi, false, true));
+        V y = Y.to_vector<float>(), want((size_t)32 * out), got(want.size()), small = host_linear(x, w, 32, in, P);
+        for (int t = 0; t < 32; t++) for (int o = 0; o < out; o++) want[(size_t)t * out + o] = small[(size_t)t * P + o % P] * gain(o), got[(size_t)t * out + o] = y[(size_t)t * N + o];
+        printf("  relative error %.4f (about 0.11 is the weight format)\n", rel(got, want));
+        auto r = ttnn::topk(ttnn::to_memory_config(Y, DRAM), 64, -1, true, true);
+        const V v = r[0].to_vector<float>();
+        const auto id = r[1].to_vector<uint32_t>();
+        int ok = 0;
+        for (int t = 0; t < 32; t++) for (int k = 0; k < 64; k++) ok += id[t * 64 + k] < (uint32_t)N && y[(size_t)t * N + id[t * 64 + k]] == v[t * 64 + k] && (!k || v[t * 64 + k] <= v[t * 64 + k - 1]);
+        printf("  %d of 2048 of the best are where the indices say, in order; row 0: %.3f, really %.3f\n", ok, v[0], *std::max_element(y.begin(), y.begin() + N));
+    });
     T("view", [] {                                                       // heads of one tile row are rows of tiles
         V x = rnd(32 * 4096, 1, 3);
         Tensor X = put(x, Shape({1, 1, 32, 4096}), DataType::BFLOAT16, L1);
@@ -214,7 +237,7 @@ int main(int argc, char** argv) {
         }
         Tensor K16 = put(k, Shape({1, 2, C, D})), V16 = put(v, Shape({1, 2, C, D}));
         for (auto [kc, wide, f, fp32] : {std::tuple{256, false, MathFidelity::HiFi2, false}, {512, false, MathFidelity::HiFi2, false}, {256, true, MathFidelity::HiFi2, false},
-                                         {256, true, MathFidelity::HiFi4, false}, {256, true, MathFidelity::HiFi4, true}}) {
+                                         {256, true, MathFidelity::HiFi4, false}, {256, true, MathFidelity::HiFi4, true}, {256, true, MathFidelity::HiFi2, true}}) {
             ttnn::operations::transformer::SDPAProgramConfig pc{.compute_with_storage_grid_size = CoreCoord(8, 4), .q_chunk_size = 32, .k_chunk_size = (size_t)kc};
             pc.exp_approx_mode = false;
             Tensor Q = put(q, Shape({1, 2, G * 32, D}), DataType::BFLOAT16, L1);

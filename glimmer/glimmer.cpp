@@ -134,9 +134,9 @@ struct Card {
         return m;
     }
 
-    static ttnn::DeviceComputeKernelConfig ck(MathFidelity f, bool full = false) {
+    static ttnn::DeviceComputeKernelConfig ck(MathFidelity f, bool full = false, bool fp32 = false) {
         ttnn::DeviceComputeKernelConfig c;
-        c.math_fidelity = f, c.math_approx_mode = false, c.fp32_dest_acc_en = false, c.packer_l1_acc = true, c.dst_full_sync_en = full;
+        c.math_fidelity = f, c.math_approx_mode = false, c.fp32_dest_acc_en = fp32, c.packer_l1_acc = true, c.dst_full_sync_en = full;
         return c;
     }
     Tensor linear(const Tensor& x, const Mat& m) const {                 // x [32, in] sharded -> [32, N] sharded
@@ -219,7 +219,7 @@ static Tensor attend(const Attn& a, const Tensor& q, const Cache& c, const Tenso
     ttnn::operations::transformer::SDPAProgramConfig pc{.compute_with_storage_grid_size = a.H >= 32 ? CoreCoord(8, 4) : CoreCoord(a.H, 1), .q_chunk_size = 32, .k_chunk_size = 256};
     pc.exp_approx_mode = false;
     Tensor y = ttnn::transformer::scaled_dot_product_attention(Card::view(q, sh(1, a.KV, a.H / a.KV * 32, a.hd)), c.k, c.v, mask, false,
-                                                               a.scale, std::nullopt, L1, pc, Card::ck(MathFidelity::HiFi2));
+                                                               a.scale, std::nullopt, L1, pc, Card::ck(MathFidelity::HiFi2, false, true));
     return Card::view(y, sh(1, 1, 32, a.H * a.hd));
 }
 
