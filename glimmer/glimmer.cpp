@@ -231,7 +231,7 @@ static Tensor attend(const Attn& a, const Tensor& q, const Cache& c, const Tenso
 struct RopeIn { Tensor cos, sin; };                                      // [1, 1, 32, hd] for the positions of a pass
 
 struct Options {
-    std::string model, draft, ids, log, force;                          // force: drafts to verify instead of the drafter's (tests)
+    std::string model, draft, ids, log, force;                          // force (tests): the tokens to emit, drafted with every 5th wrong
     int n = 256, ctx = 8192, bits = 4, attn_bits = 4, top_k = 64;
     float temp = 0, top_p = 0.95f;
     uint64_t seed = 0;
@@ -640,23 +640,26 @@ struct Engine {
             pass({prompt.begin() + i, prompt.begin() + i + m});
             slots->commit(m, m);
         }
-        int tok = pick(logits(), m - 1), made = 1;
+        int made = 0;
+        auto next = [&](const Top& t, int row) {
+            const int x = made < (int)force.size() ? force[made] : pick(t, row);
+            emit(x), made++;
+            return x;
+        };
+        int tok = next(logits(), m - 1);
         const double tp = since(t0);
         t0 = Clock::now();
         const long p0 = passes;
-        emit(tok);
         while (made < n && !stop.count(tok) && slots->t + block <= opt.ctx) {
             std::vector<int> ids{tok};
             if (ds) for (int x : propose(tok)) ids.push_back(x);
-            for (size_t i = 1; i < ids.size() && made - 1 + i < force.size(); i++) ids[i] = force[made - 1 + i];
+            for (size_t i = 1, k = made; i < ids.size() && k < force.size(); i++, k++) ids[i] = k % 5 == 4 ? (force[k] + 1) % vocab : force[k];
             pass(ids);
             const Top top = logits();
             int j = 0;
             if (log) note(ids, top);
-            do {                                                          // the target's own choice at every row; go on while it was drafted
-                tok = pick(top, j++);
-                emit(tok), made++;
-            } while (j < (int)ids.size() && ids[j] == tok && made < n && !stop.count(tok));
+            do tok = next(top, j++);                                      // the target's own choice at every row; go on while it was drafted
+            while (j < (int)ids.size() && ids[j] == tok && made < n && !stop.count(tok));
             slots->commit((int)ids.size(), j);
             passes++, kept += j;
         }

@@ -24,7 +24,7 @@ int main() {
             int n = s.t % 32 == 0 && rng() % 2 ? 32 : 1 + rng() % 16, j = 1 + rng() % n;
             if (run % 4 == 0) j = n;
             if (rng() % 8 == 0) n = 32 - s.t % 32, j = n;                 // a prompt chunk
-            if (n == 32 && s.direct(n)) j = n;
+            if (n == 32) j = n;                                           // whole rows only come from prompts
             if (s.must_compact(n)) {
                 compactions++;
                 std::vector<std::vector<int>> dest;
