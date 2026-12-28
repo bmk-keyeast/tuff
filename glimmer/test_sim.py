@@ -96,7 +96,7 @@ def main():
                  sliding_window=2048, layer_types=["sliding_attention", "full_attention"], layer_rope_theta=[500000.0, 0])
         dc = gref.tiny_draft_config(c, 1)
         dc.update(num_attention_heads=32, num_key_value_heads=8, head_dim=128, sliding_window=2048)
-        dc["dflash_config"].update(block_size=16, target_layer_ids=[0, 0, 0, 1, 1][3:], selector_rank=256, selector_top_k=16)
+        dc["dflash_config"].update(block_size=16, target_layer_ids=[0, 1], selector_rank=256, selector_top_k=16)
     w, dw = gref.tiny_weights(c), gref.tiny_draft_weights(dc)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)

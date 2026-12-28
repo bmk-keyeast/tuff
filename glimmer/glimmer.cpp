@@ -167,7 +167,7 @@ struct Card {
     static Tensor row_norm(const Tensor& x, float eps) {
         return ttnn::rms_norm(x, eps, std::nullopt, std::nullopt, std::nullopt, L1, std::nullopt, ck(MathFidelity::HiFi2));
     }
-    static Tensor view(const Tensor& x, Shape s) { return ttnn::experimental::alias_view(x, s, x.dtype(), false); }
+    static Tensor view(const Tensor& x, Shape s) { return ttnn::experimental::view(x, s); }
     static Tensor l1(const Tensor& x) { return ttnn::to_memory_config(x, L1); }
     static Tensor rows(const Tensor& x, int a, int b) {                  // tile rows [a, b) of [1, 1, R, C]
         const auto s = x.logical_shape();
