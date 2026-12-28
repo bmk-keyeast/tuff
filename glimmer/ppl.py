@@ -44,21 +44,28 @@ def raw(src, name):
 
 
 def fetch(srcs, name):
-    """-> {"bf16": W} and, for quantized matrices, {"codes": q uint8 [N, K], "scale", "offset" [N, K/256]}"""
+    """the checkpoint bytes of a tensor -> {"bf16": W} and, for quantized matrices, {"codes": packed [N, K/2], "scale",
+    "offset" [N, K/256]}; views of the download, widened by `widen`"""
     full = name if name == "lm_head" else "model.language_model." + name
     d, dt, sh = raw(srcs["bf16"], full + ".weight")
-    out = {"bf16": torch.frombuffer(bytearray(d), dtype=torch.bfloat16).reshape(sh).float()}
+    out = {"bf16": torch.frombuffer(d, dtype=torch.bfloat16).reshape(sh)}
     if "int4" in srcs and full + ".weight_packed" in srcs["int4"].map:
-        p, _, (N, K2) = raw(srcs["int4"], full + ".weight_packed")
-        p = torch.frombuffer(bytearray(p), dtype=torch.uint8).reshape(N, K2)
-        out["codes"] = torch.stack([p & 15, p >> 4], -1).reshape(N, 2 * K2)
-        for k in ("scale", "offset"):
+        for k, dt in (("packed", torch.uint8), ("scale", torch.float16), ("offset", torch.float16)):
             x, _, s = raw(srcs["int4"], full + ".weight_" + k)
-            out[k] = torch.frombuffer(bytearray(x), dtype=torch.float16).reshape(s).float()
+            out["codes" if k == "packed" else k] = torch.frombuffer(x, dtype=dt).reshape(s)
     elif "int4" in srcs and full + ".weight" in srcs["int4"].map:       # norms are trained with the quantized model
         d, _, sh = raw(srcs["int4"], full + ".weight")
-        out["q"] = torch.frombuffer(bytearray(d), dtype=torch.bfloat16).reshape(sh).float()
+        out["q"] = torch.frombuffer(d, dtype=torch.bfloat16).reshape(sh)
     return out
+
+
+def widen(t, rows=slice(None)):
+    """rows of a fetched tensor in float32, codes unpacked to uint8 (whole embeddings and heads do not fit the runner)"""
+    out = {k: v[rows] for k, v in t.items()}
+    if "codes" in out:
+        p = out["codes"]
+        out["codes"] = torch.stack([p & 15, p >> 4], -1).reshape(len(p), -1)
+    return {k: v if k == "codes" else v.float() for k, v in out.items()}
 
 
 def bfp(w, mb, choose=False):
@@ -144,9 +151,8 @@ def main():
     t = load(["embed_tokens"])["embed_tokens"]
     x = {}
     for f in fmts:                                                       # embeddings stay on the host: exact for each model
-        w = t["bf16"] if f in ("bf16", "bfp4", "bfp4x", "bfp8") else quantized(t, "int4", "embed_tokens")
-        x[f] = [gref.rms(w[i], c["rms_norm_eps"]) for i in ids]
-        del w
+        q = f if f in ("bf16", "bfp4", "bfp4x", "bfp8") else "int4"
+        x[f] = [gref.rms(quantized(widen(t, i), "bf16" if q != "int4" else q, "embed_tokens"), c["rms_norm_eps"]) for i in ids]
     del t
     mods = ["self_attn." + n + "_proj" for n in ("q", "k", "v", "gate", "o")] + ["mlp." + n + "_proj" for n in ("gate", "up", "down")] + \
            ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
@@ -155,7 +161,7 @@ def main():
     names = lambda L: [f"layers.{L}.{m}" for m in mods]
     fut = nxt.submit(load, names(0))
     for L in range(a.layers):
-        t = fut.result()
+        t = {n: widen(v) for n, v in fut.result().items()}
         fut = nxt.submit(load, names(L + 1)) if L + 1 < a.layers else None
         for f in fmts:
             cur[f] = {}
@@ -174,8 +180,11 @@ def main():
     res = {}
     lp0 = None
     for f in fmts:
-        cur[f] = {n: quantized(v, f, n) for n, v in t.items()}
-        lp = [torch.log_softmax(models[f].head(h), -1) for h in x[f]]
+        z, N = [], len(t["lm_head"]["bf16"])
+        for r in range(0, N, 16384):
+            cur[f] = {n: quantized(widen(v, slice(r, r + 16384) if n == "lm_head" else slice(None)), f, n) for n, v in t.items()}
+            z.append([models[f].head(h) for h in x[f]])
+        lp = [torch.log_softmax(torch.cat(p, -1), -1) for p in zip(*z)]
         lp0 = lp0 or lp
         r = {}
         for k, i, l, l0 in zip(("english", "code", "korean"), ids, lp, lp0):
@@ -183,7 +192,7 @@ def main():
                         top1=float((l.argmax(-1) == l0.argmax(-1)).float().mean()))
         r["weight_sqnr_db"] = float(10 * np.log10(sq[f][1] / sq[f][0])) if sq[f][0] else None
         res[f] = r
-        del cur[f], lp
+        del cur[f], lp, z
         print(f, json.dumps(r), flush=True)
     (ROOT / "results").mkdir(exist_ok=True)
     (ROOT / "results" / f"glimmer_ppl.{a.tag}.json").write_text(json.dumps(dict(tokens=a.tokens, layers=a.layers, formats=res), indent=1))
