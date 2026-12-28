@@ -275,6 +275,7 @@ int main(int argc, char** argv) {
         printf("  %d of 32 rows find their maximum; index of row 0: %u, value %.3f\n", ok, id[0], v[0]);
     });
     ttnn::close_device(*dev);
+    dev.reset();                                                         // before the runtime's own statics go
     printf("%d failed\n", bad);
     return bad != 0;
 }

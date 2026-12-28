@@ -113,16 +113,22 @@ def main():
         mk = lambda: (gref.Target(lambda n: w[n].float(), c), None if a.no_draft else gref.Drafter(
             lambda n: dw[n].float(), dc, lambda i: w["embed_tokens"][torch.as_tensor(i)], head))
         prompt = torch.randint(3, 500, (a.prompt,), generator=torch.Generator().manual_seed(3)).tolist()
-        cmd = [a.engine, "--model", str(tmp / "t"), "--ids", " ".join(map(str, prompt)), "-n", str(a.n), "--ctx", "512", "--log", str(tmp / "log")]
-        cmd += ["--sim"] * a.sim + ([] if a.no_draft else ["--draft", str(tmp / "d")])
+
+        def engine(*more):
+            cmd = [a.engine, "--model", str(tmp / "t"), "--ids", " ".join(map(str, prompt)), "-n", str(a.n), "--ctx", "512", "--log", str(tmp / "log")]
+            out = subprocess.run(cmd + ["--sim"] * a.sim + list(more), stdout=subprocess.PIPE, text=True)
+            print("engine exit code", out.returncode, flush=True)
+            assert out.returncode == 0
+            return [int(x) for x in [s for s in out.stdout.splitlines() if s.strip() and s.replace(" ", "").isdigit()][-1].split()]    # ttsim prints too
+
+        draft = [] if a.no_draft else ["--draft", str(tmp / "d")]
         if a.forced:
-            t, _ = mk()
-            right = gref.generate(t, None, prompt, a.n + 16)[0]
-            cmd += ["--force", " ".join(str(x if i % 5 else (x + 1) % 500) for i, x in enumerate(right, 1))]
-        out = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
-        print("engine exit code", out.returncode, flush=True)
-        assert out.returncode == 0
-        got = [int(x) for x in [s for s in out.stdout.splitlines() if s.strip() and s.replace(' ', '').isdigit()][-1].split()]    # ttsim prints too
+            plain = engine()                                              # a token per pass: what the engine itself says
+            draft += ["--force", " ".join(str(x if i % 5 else (x + 1) % 500) for i, x in enumerate(plain, 1))]
+        got = engine(*draft)
+        if a.forced:
+            n = next((i for i, (u, v) in enumerate(zip(plain, got)) if u != v), a.n)
+            print(f"the same {n} of {a.n} tokens as one at a time")
         log = [json.loads(x) for x in (tmp / "log").read_text().splitlines()]
     t, d = mk()
     taps = dc["dflash_config"]["target_layer_ids"] if d else ()
@@ -146,8 +152,7 @@ def main():
             s = ref[r].abs().max()
             errs += [float((ref[r, k] - v).abs() / s) for k, v in p["top"][r]]
             gaps.append(float((ref[r].max() - ref[r, p["top"][r][0][0]]) / s))
-        j = log[i + 1]["t"] - p["t"] if i + 1 < len(log) else m
-        j = min(j, m)
+        j = log[i + 1]["t"] - p["t"] if i + 1 < len(log) else len(got) - 1 - sum(kept)
         assert all(p["ids"][r + 1] == p["top"][r][0][0] for r in range(j - 1))
         t.commit(j)
         kept.append(j)
