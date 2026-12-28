@@ -18,6 +18,7 @@
 #include <random>
 #include <set>
 
+#include <tt-metalium/work_split.hpp>
 #include <ttnn/device.hpp>
 #include <ttnn/operations/core/to_memory_config/to_memory_config_op.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
@@ -61,27 +62,26 @@ static int rope_row(int i, int hd) { return i / hd * hd + (i % 2 ? hd / 2 : 0) +
 
 struct Card {
     std::shared_ptr<ttnn::MeshDevice> dev;
-    int banks, grid_y;
+    int banks;
+    CoreCoord grid;
     bool traced;
 
     explicit Card(bool traced_) : traced(traced_) {
         dev = ttnn::open_mesh_device(0, DEFAULT_L1_SMALL_SIZE, traced ? 256u << 20 : 0);
         banks = dev->num_dram_channels();
-        grid_y = (int)dev->compute_with_storage_grid_size().y;
+        grid = dev->compute_with_storage_grid_size();
     }
     ~Card() { ttnn::close_device(*dev); }
 
-    static CoreCoord rect(int n) { return CoreCoord(std::min(n, 8), (n + 7) / 8); }
     int cores(int tiles) const {                                         // cores that hold a row of tiles evenly
         for (int c : {80, 64, 40, 32, 24, 16, 8, 4, 2})
-            if (tiles % c == 0 && c / 8 <= grid_y) return c;
+            if (tiles % c == 0 && c <= (int)(grid.x * grid.y)) return c;
         return 1;
     }
     MemoryConfig ws(int width) const {                                   // [32, width] spread over the L1 of cores(width)
         const int c = cores(width / 32);
-        const auto g = rect(c);
-        return MemoryConfig(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1,
-                            ShardSpec(CoreRangeSet(CoreRange({0, 0}, {g.x - 1, g.y - 1})), {32u, (U32)(width / c)}));
+        return MemoryConfig(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1,        // the placement the matmul gives its products
+                            ShardSpec(num_cores_to_corerangeset(c, grid, true), {32u, (U32)(width / c)}));
     }
     static TensorSpec spec(Shape s, DataType t, Layout l, MemoryConfig m) { return TensorSpec(s, TensorLayout(t, PageConfig(l), m)); }
 
@@ -154,7 +154,7 @@ struct Card {
     Tensor norm(const Tensor& x, const Tensor& w, float eps) const {
         const int d = x.logical_shape()[3], c = cores(d / 32);
         ttnn::prim::LayerNormShardedMultiCoreProgramConfig pc;
-        pc.compute_with_storage_grid_size = rect(c);
+        pc.compute_with_storage_grid_size = CoreCoord(std::min<size_t>(c, grid.x), (c + grid.x - 1) / grid.x);
         pc.subblock_w = 1, pc.block_h = 1, pc.block_w = d / 32 / c, pc.inplace = false;
         return ttnn::rms_norm(x, eps, w, std::nullopt, std::nullopt, x.memory_config(), pc, ck(MathFidelity::HiFi2));
     }
@@ -216,7 +216,7 @@ struct Attn { int H, KV, hd; float scale; };
 
 // q [1, 1, H * 32, hd] (a tile row per head) against a cache under mask [1, 1, 32 * H / KV, slots] -> [1, 1, 32, H * hd]
 static Tensor attend(const Attn& a, const Tensor& q, const Cache& c, const Tensor& mask) {
-    ttnn::operations::transformer::SDPAProgramConfig pc{.compute_with_storage_grid_size = Card::rect(std::min(a.H, 32)), .q_chunk_size = 32, .k_chunk_size = 256};
+    ttnn::operations::transformer::SDPAProgramConfig pc{.compute_with_storage_grid_size = a.H >= 32 ? CoreCoord(8, 4) : CoreCoord(a.H, 1), .q_chunk_size = 32, .k_chunk_size = 256};
     pc.exp_approx_mode = false;
     Tensor y = ttnn::transformer::scaled_dot_product_attention(Card::view(q, sh(1, a.KV, a.H / a.KV * 32, a.hd)), c.k, c.v, mask, false,
                                                                a.scale, std::nullopt, L1, pc, Card::ck(MathFidelity::HiFi2));

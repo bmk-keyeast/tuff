@@ -212,12 +212,14 @@ int main(int argc, char** argv) {
                 want[i * D + d] = s / z;
             }
         }
-        for (int kc : {256, 512}) {
+        Tensor K16 = put(k, Shape({1, 2, C, D})), V16 = put(v, Shape({1, 2, C, D}));
+        for (auto [kc, wide, f, fp32] : {std::tuple{256, false, MathFidelity::HiFi2, false}, {512, false, MathFidelity::HiFi2, false}, {256, true, MathFidelity::HiFi2, false},
+                                         {256, true, MathFidelity::HiFi4, false}, {256, true, MathFidelity::HiFi4, true}}) {
             ttnn::operations::transformer::SDPAProgramConfig pc{.compute_with_storage_grid_size = CoreCoord(8, 4), .q_chunk_size = 32, .k_chunk_size = (size_t)kc};
             pc.exp_approx_mode = false;
             Tensor Q = put(q, Shape({1, 2, G * 32, D}), DataType::BFLOAT16, L1);
-            Tensor A = ttnn::transformer::scaled_dot_product_attention(Q, K, Vt, M, false, scale, std::nullopt, L1, pc, ck(MathFidelity::HiFi2));
-            printf("  folded heads, k chunk %d: relative error %.5f\n", kc, rel(A.to_vector<float>(), want));
+            Tensor A = ttnn::transformer::scaled_dot_product_attention(Q, wide ? K16 : K, wide ? V16 : Vt, M, false, scale, std::nullopt, L1, pc, ck(f, fp32));
+            printf("  folded heads, k chunk %d, %s cache, fidelity %d, fp32 %d: relative error %.5f\n", kc, wide ? "bf16" : "bfp8", (int)f, fp32, rel(A.to_vector<float>(), want));
         }
     });
 
@@ -240,7 +242,7 @@ int main(int argc, char** argv) {
         Tensor X = put(x, Shape({1, 1, 32, n}));
         auto r = ttnn::topk(X, 32, -1, true, true);
         V v = r[0].to_vector<float>();
-        auto id = r[1].to_layout(Layout::ROW_MAJOR).to_vector<uint32_t>();
+        auto id = r[1].to_vector<uint32_t>();
         int ok = 0;
         for (int t = 0; t < 32; t++) {
             auto row = x.begin() + (size_t)t * n;
