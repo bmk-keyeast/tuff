@@ -44,10 +44,9 @@ static TensorSpec spec(Shape s, DataType t, Layout l, MemoryConfig m) { return T
 static Tensor put(const V& v, Shape s, DataType t = DataType::BFLOAT16, MemoryConfig m = DRAM) {
     return Tensor::from_vector(v, spec(s, t, Layout::TILE, m), dev.get());
 }
-// width-sharded over the first n cores, row by row
+// width-sharded over a rectangle of n cores, 8 to a row
 static MemoryConfig ws(int n, int tiles_w, int h = 32) {
-    const auto g = dev->compute_with_storage_grid_size();
-    auto cores = num_cores_to_corerangeset(n, g, true);
+    CoreRangeSet cores(CoreRange(CoreCoord(0, 0), CoreCoord(std::min(n, 8) - 1, (n - 1) / 8)));
     return MemoryConfig(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1, ShardSpec(cores, {(uint32_t)h, (uint32_t)(tiles_w / n * 32)}));
 }
 static MemoryConfig dram_ws(int in, int N) {
@@ -118,7 +117,7 @@ int main(int argc, char** argv) {
     printf("grid %zu x %zu, %d DRAM banks, L1 %u B per core\n", g.x, g.y, dev->num_dram_channels(), dev->l1_size_per_core());
     fflush(stdout);
 
-    T("linear_small", [] { linear(832, 512, 13, 16, 2, 8); });
+    T("linear_small", [] { linear(832, 512, 2, 16, 2, 8); });
     T("linear_o", [] { linear(4096, 6656, 16, 16, 3, 8); });
     T("linear_qkvg", [] { linear(6656, 8704, 16, 16, 3, 8); });
 
