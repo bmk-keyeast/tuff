@@ -117,10 +117,19 @@ OWN = ("bf16", "bfp4", "bfp4x", "bfp8", "mix", "mixd", "mixh")                # 
 
 def texts(tok, T):
     """T tokens each of English prose, Python code and Korean prose"""
+    import urllib.error
     import urllib.request
     import pyarrow.parquet as pq
     import io
-    get = lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "tuff"}), timeout=60).read()
+
+    def get(u):
+        for wait in (20, 40, 80, 160, None):                             # shared runners share a rate limit
+            try:
+                return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "tuff"}), timeout=60).read()
+            except urllib.error.HTTPError as e:
+                if e.code != 429 or wait is None:
+                    raise
+                time.sleep(float(e.headers.get("Retry-After") or wait))
     wiki = pq.read_table(io.BytesIO(get("https://huggingface.co/datasets/Salesforce/wikitext/resolve/main/wikitext-2-raw-v1/test-00000-of-00001.parquet")))
     en = "".join(wiki["text"].to_pylist())[:40000]
     code = get("https://raw.githubusercontent.com/python/cpython/v3.13.0/Lib/heapq.py").decode()
