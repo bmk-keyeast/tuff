@@ -1,0 +1,38 @@
+# The card code of glimmer/ really compiled against tt-metal and run on Tenstorrent's bit-exact Blackhole simulator
+# (ttsim): says whether the numbers are right and the buffers fit, not how fast a p150a is.
+name: glimmer-sim
+on:
+  workflow_dispatch:
+    inputs:
+      run: { description: "command to run in the build directory", default: "./probe" }
+
+permissions:
+  contents: read
+
+env:
+  TT: v0.84.0
+  SIM: v1.20.0
+
+jobs:
+  sim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: tt-metal and the simulator
+        run: |
+          mkdir -p ~/tt && cd ~/tt
+          B=https://github.com/tenstorrent/tt-metal/releases/download/$TT; v=${TT#v}
+          for p in tt-metalium tt-metalium-dev tt-metalium-jit tt-nn tt-nn-dev; do curl -sfLO $B/${p}_$v.ubuntu24.04_amd64.deb & done
+          curl -sfLO https://github.com/tenstorrent/ttsim/releases/download/$SIM/libttsim_bh.so &
+          wait; ls -la
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -yq ./*.deb cmake g++ libomp-dev 2>&1 | tail -3
+          dpkg -L tt-metalium-jit | grep -v '\.\(h\|hpp\|cpp\|cc\)$' | head -20; dpkg -L tt-nn | head -20
+      - name: build
+        run: |
+          cmake -S glimmer -B build -DCMAKE_CXX_COMPILER=${CXX:-g++} && cmake --build build -j4 2>&1 | tail -60
+      - name: run
+        run: |
+          export TT_METAL_SIMULATOR=$HOME/tt/libttsim_bh.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_LOGGER_LEVEL=error
+          cd build && time ${{ inputs.run }}
