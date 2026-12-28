@@ -36,11 +36,14 @@ def bfp(w, mb):
     return torch.where((err[1] < err[0])[:, None], qs[1], qs[0]).reshape(-1, w.shape[1])[:len(w)]
 
 
+ATTN_BITS = 4
+
+
 def on_card(name, w, hd):
     """the weight the card computes with"""
     if w.ndim != 2 or "codebook" in name or "embed" in name:
         return w
-    mb = 7 if "kernel_projection" in name or "hidden_projection" in name else 3
+    mb = 7 if "kernel_projection" in name or "hidden_projection" in name or (ATTN_BITS == 8 and "self_attn" in name) else 3
     if not name.endswith(("q_proj", "k_proj")):
         return bfp(w, mb)
     i = torch.arange(len(w))
@@ -93,7 +96,10 @@ def main():
     ap.add_argument("--turns", action="store_true", help="only: a conversation in three turns == its tokens as one prompt")
     ap.add_argument("-n", type=int, default=40)
     ap.add_argument("--prompt", type=int, default=90)
+    ap.add_argument("--attn-bits", type=int, default=4)
     a = ap.parse_args()
+    global ATTN_BITS
+    ATTN_BITS = a.attn_bits
     c = gref.tiny_config(4)
     if a.size == "tiny":
         c.update(hidden_size=512, intermediate_size=1024, vocab_size=2048)
@@ -116,7 +122,7 @@ def main():
         prompt = torch.randint(3, 500, (a.prompt,), generator=torch.Generator().manual_seed(3)).tolist()
 
         def engine(*more, turns=(prompt,), n=a.n):
-            cmd = [a.engine, "--model", str(tmp / "t"), "-n", str(n), "--ctx", "512", "--log", str(tmp / "log")] + ["--sim"] * a.sim + list(more)
+            cmd = [a.engine, "--model", str(tmp / "t"), "-n", str(n), "--ctx", "512", "--attn-bits", str(a.attn_bits), "--log", str(tmp / "log")] + ["--sim"] * a.sim + list(more)
             out = subprocess.run(cmd, input="".join(" ".join(map(str, t)) + "\n" for t in turns), stdout=subprocess.PIPE, text=True)
             print("engine exit code", out.returncode, flush=True)
             assert out.returncode == 0

@@ -68,8 +68,11 @@ agreement are against the bf16 model.
 | bf16 checkpoint in plain BFP4 | 0.085 / 0.357 / 0.060 | 91 / 81 / 91% | |
 | INT4 checkpoint rounded again to BFP4 | 0.122 / 0.360 / 0.094 | 90 / 81 / 87% | loses what its training gained |
 | INT4 checkpoint in BFP8 | 0.069 / 0.219 / 0.051 | 92 / 86 / 92% | twice the bytes |
+| **bf16 checkpoint, attention in BFP8** | **0.059 / 0.256 / 0.039** | **92 / 87 / 93%** | `--attn-bits 8`: reads 15% more, 9 to 11% slower by the estimate |
+| the same with the LM head in BFP8 too | 0.053 / 0.249 / 0.035 | 93 / 86 / 94% | not an option of the engine yet |
+| attention and the MLP's down projection in BFP8 | 0.037 / 0.156 / 0.025 | 94 / 88 / 95% | reads 38% more; not an option of the engine yet |
 
-English and Korean lose no more than Meta's own INT4 does; code loses more. Keeping the INT4 codes as BFP4 integers and
+English and Korean lose about as much as with Meta's own INT4; code loses more. `--attn-bits 8` closes most of that gap. Keeping the INT4 codes as BFP4 integers and
 applying their scales inside the product (`qcode4`) would give 0.069 / 0.229 / 0.054 at almost the same size. That needs a
 custom compute kernel, which is worth writing once there is a card to tune it on.
 
