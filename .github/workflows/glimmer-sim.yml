@@ -4,7 +4,9 @@ name: glimmer-sim
 on:
   workflow_dispatch:
     inputs:
-      run: { description: "command to run in the build directory", default: "./probe" }
+      run:
+        description: "commands to run in the build directory, one job each (JSON list)"
+        default: '["./probe linear_small view rope gate_mul sharded_norm", "./probe cache_sdpa", "./probe linear_o", "./probe linear_qkvg", "./probe topk"]'
 
 permissions:
   contents: read
@@ -16,7 +18,11 @@ env:
 jobs:
   sim:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(inputs.run) }}
     steps:
       - uses: actions/checkout@v4
       - name: tt-metal and the simulator
@@ -28,13 +34,11 @@ jobs:
           wait; ls -la
           sudo apt-get update -q > /dev/null
           sudo apt-get install -yq ./*.deb cmake g++ libomp-dev 2>&1 | tail -3
-          dpkg -L tt-metalium-jit | grep -v '\.\(h\|hpp\|cpp\|cc\)$' | head -20; dpkg -L tt-nn | head -20
       - name: build
         run: |
           set -o pipefail
-          nm -DC $(dpkg -L tt-nn | grep '_ttnncpp.so$\|libttnn.*so$' | head -1) | grep -m3 ' ttnn::topk(' || true
           cmake -S glimmer -B build -DCMAKE_CXX_COMPILER=${CXX:-g++} && cmake --build build -j4 2>&1 | tail -60
       - name: run
         run: |
           export TT_METAL_SIMULATOR=$HOME/tt/libttsim_bh.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_LOGGER_LEVEL=error
-          cd build && time ${{ inputs.run }}
+          cd build && time ${{ matrix.run }}
