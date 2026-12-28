@@ -190,6 +190,8 @@ struct Card {
     }
 
     struct Trace { std::optional<ttnn::MeshTraceId> id; };
+    // The first call runs fn twice (to compile it, then its trace): Engine::warm makes that call while the caches are empty,
+    // because a compaction overwrites what it read.
     template <class F> void run(Trace& t, const F& fn) {
         if (!traced) return fn();                                        // the simulator has no fast dispatch
         const ttnn::QueueId q(0);
@@ -339,7 +341,20 @@ struct Engine {
             pt.push_back(card.ints(Shape({1, (U32)kv})));
             cpt.push_back(card.ints(Shape({1, (U32)(kv * (Slots::O + 1))})));
         }
+        warm();
         if (!o.sim) fprintf(stderr, "\rmodel on the card in %.0f s              \n", since(t0));
+    }
+    // every stage once on zeros: compiled and captured before the first token, and before anything lies in the caches
+    void warm() {
+        card.run(t_body, [&] { body(); });
+        card.run(t_head, [&] { ttop = head(xf); });
+        if (ds) {
+            card.run(t_ctx, [&] { ctx(); });
+            card.run(t_block, [&] { draft_block(); });
+            card.run(t_dhead, [&] { dtop = head(bx); });
+        }
+        card.run(t_compact, [&] { gather(); });
+        read(ttop);                                                      // wait for all of it
     }
     ~Engine() { if (log) fclose(log); }
 
