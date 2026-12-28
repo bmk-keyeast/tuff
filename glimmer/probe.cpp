@@ -19,11 +19,17 @@
 #include <ttnn/operations/experimental/transformer/rotary_embedding_llama/rotary_embedding_llama.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/normalization/rmsnorm/rmsnorm.hpp>
-#include <ttnn/operations/reduction/topk/topk.hpp>
 #include <ttnn/operations/transformer/sdpa/sdpa.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "tiles.h"
+
+namespace ttnn {                                                         // exported, but its header is not packaged (v0.84)
+std::vector<Tensor> topk(const Tensor&, uint32_t k, int8_t dim, bool largest, bool sorted,
+                         const std::optional<tt::tt_metal::MemoryConfig>& = std::nullopt,
+                         const std::optional<tt::tt_metal::CoreRangeSet>& = std::nullopt, const std::optional<Tensor>& = std::nullopt,
+                         std::optional<std::tuple<Tensor&, Tensor&>> = std::nullopt, bool stable = false);
+}
 
 using namespace tt::tt_metal;
 using ttnn::Tensor;

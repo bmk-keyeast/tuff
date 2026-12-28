@@ -31,6 +31,8 @@ jobs:
           dpkg -L tt-metalium-jit | grep -v '\.\(h\|hpp\|cpp\|cc\)$' | head -20; dpkg -L tt-nn | head -20
       - name: build
         run: |
+          set -o pipefail
+          nm -DC $(dpkg -L tt-nn | grep '_ttnncpp.so$\|libttnn.*so$' | head -1) | grep -m3 ' ttnn::topk(' || true
           cmake -S glimmer -B build -DCMAKE_CXX_COMPILER=${CXX:-g++} && cmake --build build -j4 2>&1 | tail -60
       - name: run
         run: |
