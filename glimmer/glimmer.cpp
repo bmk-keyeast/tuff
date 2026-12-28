@@ -407,13 +407,17 @@ struct Engine {
         const int n = x.logical_shape()[2] / 32;
         return ttnn::experimental::rotary_embedding_llama(x, Card::tile(r.cos, n), Card::tile(r.sin, n), trans, false, L1, Card::ck(MathFidelity::HiFi2));
     }
-    Tensor act_mul(const Tensor& a, const Tensor& b, UOp op, const MemoryConfig& m) {                     // a * op(b)
+    Tensor act_mul(const Tensor& a, const Tensor& b, UOp op, const MemoryConfig& m, DataType t = BF16) {  // a * op(b)
         const std::vector<Unary> act{op == UOp::SIGMOID ? Unary(op, {4.f, 0.f}) : Unary(op)};
-        return ttnn::multiply(a, b, BF16, m, std::nullopt, {}, {}, act);
+        return ttnn::multiply(a, b, t, m, std::nullopt, {}, {}, act);
     }
     Tensor mlp(const Tensor& h, const Mat& gate, const Mat& up, const Mat& down) {
-        Tensor g = card.linear(h, gate), u = card.linear(h, up);
-        return card.linear(act_mul(u, g, UOp::SILU, u.memory_config()), down);
+        // bfp8: every core of the next product holds all 624 tiles of its input, which in bf16 is most of its L1
+        auto inner = [&] {
+            Tensor g = card.linear(h, gate), u = card.linear(h, up);
+            return act_mul(u, g, UOp::SILU, u.memory_config(), DataType::BFLOAT8_B);
+        };
+        return card.linear(inner(), down);
     }
     Tensor heads(const Tensor& y, int hd) {                               // a sharded product as one tile row per head
         const int N = y.logical_shape()[3];
