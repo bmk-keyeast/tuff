@@ -1,7 +1,7 @@
 """Muse Glimmer 1.5 30B (text) and its DFlash-2 drafter, written out in plain float32 torch: the specification the C++
 engine (engine/glimmer.cpp) is checked against.
 
-    python glimmer/ref.py          # self-check against transformers' MuseGlimmer on a tiny random config (needs >= 5.27)
+    python glimmer/gref.py          # self-check against transformers' MuseGlimmer on a tiny random config (needs >= 5.27)
 
 Target   52 pre/post-normed layers: gated GQA attention (32 q heads, 2 kv heads, q and k RMS-normed without weights, q
          scaled by 3.87) and a SwiGLU MLP. Every 4th layer attends globally without positions, the others over the last

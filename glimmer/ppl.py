@@ -1,5 +1,5 @@
 """How much accuracy each card weight format costs on the real Muse Glimmer 1.5 30B: the checkpoint streamed layer by
-layer over HTTP (glimmer/ref.py's forward pass, nothing on disk), all formats against bf16 on the same text.
+layer over HTTP (glimmer/gref.py's forward pass, nothing on disk), all formats against bf16 on the same text.
 
     python glimmer/ppl.py --formats bf16,int4,bfp4 [--tokens 512] [--layers 52]      # -> results/glimmer_ppl.<tag>.json
 
@@ -25,7 +25,7 @@ import torch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "glimmer")]
 import loader  # noqa: E402
-import ref  # noqa: E402
+import gref  # noqa: E402
 
 BASE = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B{}/resolve/main/"
 TEXTS = {"english": ("Salesforce/wikitext", "wikitext-2-raw-v1", "test"), "code": None, "korean": None}
@@ -135,7 +135,7 @@ def main():
     if any(f.startswith(("q", "int4")) for f in fmts):
         srcs["int4"] = source("-INT4")
     cur = {}
-    mk = lambda f: ref.Target(lambda n: cur[f][n], c)
+    mk = lambda f: gref.Target(lambda n: cur[f][n], c)
     models, pos = {f: mk(f) for f in fmts}, torch.arange(a.tokens)
 
     def load(names):
@@ -145,7 +145,7 @@ def main():
     x = {}
     for f in fmts:                                                       # embeddings stay on the host: exact for each model
         w = t["bf16"] if f in ("bf16", "bfp4", "bfp4x", "bfp8") else quantized(t, "int4", "embed_tokens")
-        x[f] = [ref.rms(w[i], c["rms_norm_eps"]) for i in ids]
+        x[f] = [gref.rms(w[i], c["rms_norm_eps"]) for i in ids]
         del w
     del t
     mods = ["self_attn." + n + "_proj" for n in ("q", "k", "v", "gate", "o")] + ["mlp." + n + "_proj" for n in ("gate", "up", "down")] + \

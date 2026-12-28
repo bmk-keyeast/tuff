@@ -29,7 +29,7 @@ jobs:
       - run: |
           pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           pip install -q "transformers==5.27.1" numpy pyarrow
-      - run: python glimmer/ref.py
+      - run: python glimmer/gref.py
       - run: python -u glimmer/ppl.py --formats "${{ matrix.formats }}" --tokens "${{ inputs.tokens }}" --tag ${{ matrix.tag }}
       - uses: actions/upload-artifact@v4
         with: { name: "ppl-${{ matrix.tag }}", path: "results/glimmer_ppl.*.json" }
