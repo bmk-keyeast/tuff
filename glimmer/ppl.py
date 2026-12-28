@@ -183,7 +183,7 @@ def main():
             for n, v in t.items():
                 cur[f][n] = quantized(v, f, n)
                 if v["bf16"].ndim == 2 and f != "bf16":
-                    base = v["bf16"] if f in ("bfp4", "bfp4x", "bfp8") else (v["codes"] + v["offset"].repeat_interleave(256, 1)) * v["scale"].repeat_interleave(256, 1)
+                    base = v["bf16"] if f in OWN else (v["codes"] + v["offset"].repeat_interleave(256, 1)) * v["scale"].repeat_interleave(256, 1)
                     sq[f][0] += float(((cur[f][n] - base) ** 2).sum())
                     sq[f][1] += float((base ** 2).sum())
             x[f] = [models[f].layer(L, h, pos)[0] for h in x[f]]
