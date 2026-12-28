@@ -32,6 +32,10 @@ Part of the KEYEAST club's Tenstorrent work at Changwon Science High School.
 > is a **model prediction** fed by measured routing, not a measurement on the target host
 > ([`bench/host.sh`](bench/host.sh) measures it once the host is built).
 
+> **Second model:** [`glimmer/`](glimmer/) is a C++ engine for **Muse Glimmer 1.5 30B** with its DFlash-2 drafter, running
+> on the p150a alone. Its arithmetic matches the reference on Tenstorrent's Blackhole simulator; it has not run on a card,
+> and its 57 to 78 tokens/s for code is an estimate. Everything below this line is about QFN.
+
 ## Headline
 
 Predicted decode, batch 1, 4k context, E5-2690 v4 with 64 GB, routed experts BFP4. Hit rate measured on a real routing
@@ -525,6 +529,14 @@ an ATX 3.1 PSU with a 12V-2x6 connector (≥ 800 W suggested), a free slot next 
 reporting set to "OS First" in the BIOS.
 
 ## 한국어 요약
+
+**Muse Glimmer 1.5 30B 엔진** ([`glimmer/`](glimmer/), C++): p150a **한 장에서만** 돌아갑니다. GPU나 CPU로 계산을 나누지 않습니다.
+- 본 모델과 DFlash-2 초안 모델이 모두 카드에 올라갑니다. 초안 15개를 확인하는 데 드는 가중치 읽기가 토큰 1개를 만들 때와 같습니다.
+- 카드가 아직 없어서 Tenstorrent의 Blackhole 시뮬레이터(ttsim)로 확인했습니다. 실제 30B 크기의 층에서 기준 구현과 결과가 맞습니다.
+- 예상 속도는 코드 57~78, 한국어 46~63토큰/초입니다. **추정치이고 카드에서 잰 값이 아닙니다.** 패스당 받아들이는 토큰 수(코드 3.6, 한국어 2.9)는 실제 모델로 쟀지만, 답변 하나씩의 앞 300토큰이라 표본이 작습니다.
+- 시뮬레이터로는 속도와 트레이스 재생을 확인할 수 없어서, 카드가 오면 그것부터 봐야 합니다. 이미지 입력은 지원하지 않습니다.
+
+아래는 모두 QFN 엔진 이야기입니다.
 
 **Qwen3.8-Flash-Next 전용** 추론 엔진입니다. NVIDIA GPU용인 Strata·Basalt처럼 이 모델 하나만을 위해 만들지만,
 대상 하드웨어는 Tenstorrent Blackhole p150a 한 장과 DDR4 제온 서버(E5-2690 v4, 이후 8259CL)입니다.
