@@ -83,6 +83,7 @@ custom compute kernel, which is worth writing once there is a card to tune it on
 | [`gref.py`](gref.py), the reference | `transformers` 5.27.1 | equal; the drafter's convolutions and selector are not in `transformers`: written from Meta's code, not compared by running it |
 | [`slots_test.cpp`](slots_test.cpp), the KV cache | a plain list of tokens | 5672 random passes, 645 compactions: every query sees exactly its window |
 | [`test_sim.py`](test_sim.py) `--size real`: one local and one global layer and a 1-layer drafter at the 30B model's sizes, 50512 of the 202048 vocabulary rows | `gref.py` with the same rounded weights | mean error of the logits 0.9%, worst 2.7%; 29 of 30 drafts equal |
+| the same with `--attn-bits 8` | same | mean 0.7%, worst 2.1%; 14 of 15 drafts equal |
 | `test_sim.py`: 4 small layers, 90-token prompt, past the window and several compactions | same | mean 2.0%, worst 11%, on a random network; 218 of 273 drafts equal |
 | `--forced`: 5 tokens kept and 3 rolled back per pass | same | mean 2.1%, worst 8.9% |
 | `--turns`: a conversation in three turns | its tokens as one prompt | the same tokens |
