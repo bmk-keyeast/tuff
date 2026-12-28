@@ -6,7 +6,7 @@ on:
     inputs:
       run:
         description: "commands to run in the build directory, one job each (JSON list)"
-        default: '["./probe linear_small view rope gate_mul sharded_norm", "./probe cache_sdpa", "./probe linear_o", "./probe linear_qkvg", "./probe topk"]'
+        default: '["./probe", "python3 ../glimmer/test_sim.py ./glimmer --sim", "python3 ../glimmer/test_sim.py ./glimmer --sim --forced", "python3 ../glimmer/test_sim.py ./glimmer --sim --no-draft -n 12", "python3 ../glimmer/test_sim.py ./glimmer --sim --size real -n 3 --prompt 40"]'
 
 permissions:
   contents: read
@@ -33,12 +33,14 @@ jobs:
           curl -sfLO https://github.com/tenstorrent/ttsim/releases/download/$SIM/libttsim_bh.so &
           wait; ls -la
           sudo apt-get update -q > /dev/null
-          sudo apt-get install -yq ./*.deb cmake g++ libomp-dev 2>&1 | tail -3
+          sudo apt-get install -yq ./*.deb cmake g++ libomp-dev 2>&1 | tail -3 &
+          pip install -q --break-system-packages torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -q --break-system-packages numpy safetensors; wait
       - name: build
         run: |
           set -o pipefail
           cmake -S glimmer -B build -DCMAKE_CXX_COMPILER=${CXX:-g++} && cmake --build build -j4 2>&1 | tail -60
       - name: run
         run: |
-          export TT_METAL_SIMULATOR=$HOME/tt/libttsim_bh.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_LOGGER_LEVEL=error
+          export TT_METAL_SIMULATOR=$HOME/tt/libttsim_bh.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 TT_METAL_LOGGER_LEVEL=error
           cd build && time ${{ matrix.run }}

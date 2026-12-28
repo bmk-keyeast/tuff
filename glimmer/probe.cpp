@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     T("view", [] {                                                       // heads of one tile row are rows of tiles
         V x = rnd(32 * 4096, 1, 3);
         Tensor X = put(x, Shape({1, 1, 32, 4096}), DataType::BFLOAT16, L1);
-        Tensor Q = ttnn::experimental::alias_view(X, Shape({1, 2, 512, 128}), DataType::BFLOAT16);
+        Tensor Q = ttnn::experimental::alias_view(X, Shape({1, 2, 512, 128}), DataType::BFLOAT16, false);
         V q = Q.to_vector<float>(), want(x.size());
         for (int h = 0; h < 32; h++) for (int t = 0; t < 32; t++) for (int c = 0; c < 128; c++)
             want[((size_t)h * 32 + t) * 128 + c] = x[(size_t)t * 4096 + h * 128 + c];
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
         V k = rnd(2 * C * D, 1, 6), v = rnd(2 * C * D, 1, 7), kn = rnd(2 * 32 * D, 1, 8), q = rnd(2 * G * 32 * D, 1, 9);
         Tensor K = put(k, Shape({1, 2, C, D}), DataType::BFLOAT8_B), Vt = put(v, Shape({1, 2, C, D}), DataType::BFLOAT8_B);
         const int slot = 37;                                             // tile row
-        Tensor Kb = ttnn::experimental::alias_view(K, Shape({2 * C / 32, 1, 32, D}), DataType::BFLOAT8_B);
+        Tensor Kb = ttnn::experimental::alias_view(K, Shape({2 * C / 32, 1, 32, D}), DataType::BFLOAT8_B, false);
         Tensor Kn = put(kn, Shape({1, 1, 64, D}), DataType::BFLOAT8_B, L1);
         Tensor pt = Tensor::from_vector(std::vector<int32_t>{slot, slot + (int)C / 32}, spec(Shape({1, 2}), DataType::INT32, Layout::ROW_MAJOR, DRAM), dev.get());
         ttnn::experimental::paged_fill_cache(Kb, Kn, pt, std::nullopt, 0, std::nullopt, std::nullopt);
