@@ -97,7 +97,7 @@ class Layer:
     """One decode layer's weights and state on the card."""
 
     def __init__(self, cfg, ck, L, ref_blk, expert_fmt=ttnn.bfloat8_b, dense_fmt=ttnn.bfloat8_b, n_experts=None,
-                 load_experts=True):
+                 load_experts=True, l1_weights=()):
         dev = cfg.dev
         self.cfg, self.L, self.dev = cfg, L, dev
         p = f"layers.{L}."
@@ -132,36 +132,56 @@ class Layer:
         self.gate_bias = g("ffn.gate.bias")
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
+        self.shared_in_sparse = expert_fmt == ttnn.bfloat8_b
         self._get = g
         if load_experts:
             self.upload_experts()
-        sh13 = None
         self._after_experts(g, dense_fmt)
-        self.pc = {n: cfg.gemv(k, m) for n, (k, m) in dict(
-            wq_a=(D, QR), wq_b=(QR, NH * HD), wkv=(D, HD), wo_b=(OG * OR_, D), sh13=(D, 2 * I), sh2=(I, D)).items()}
-        self.pc13 = cfg.sparse(D, 2 * I, 9, 16)
-        self.pc2 = cfg.sparse(I, D, 8, 8)
+        # per-core N / in0_block_w from the S13 (dense) and S12 (sparse) sweeps
+        self.pc = {n: cfg.gemv(k, m, pcn, bw) for n, (k, m, pcn, bw) in dict(
+            wq_a=(D, QR, 2, 16), wq_b=(QR, NH * HD, 16, 2), wkv=(D, HD, 2, 16), wo_b=(OG * OR_, D, 5, 4),
+            sh13=(D, 2 * I, 9, 8), sh2=(I, D, 4, 8)).items()}
+        # weights kept resident in on-chip SRAM, width-sharded so each core reads its own slice (S15: wq_b 120 -> 29 us,
+        # wo_b 110 -> 54 us). Only worth it when the card holds few layers: usable L1 is ~139 MiB per card.
+        for name, pcn in (("wq_b", 16), ("wo_b", 2)):   # wo_b on 80 cores: 0.53 + 0.66 MiB per core with wq_b
+            if name in l1_weights:
+                w = getattr(self, name)
+                k, m = w.shape[-2], w.shape[-1]
+                cores = ttnn.num_cores_to_corerangeset(m // 32 // pcn, cfg.G, row_wise=True)
+                mem = ttnn.create_sharded_memory_config((k, pcn * 32), cores, ttnn.ShardStrategy.WIDTH,
+                                                        use_height_and_width_as_shard_shape=True)
+                setattr(self, name, ttnn.to_memory_config(w, mem))
+                ttnn.deallocate(w)
+                self.pc[name] = cfg.gemv(k, m, pcn, 8)
+        self.pc13 = cfg.sparse(D, 2 * I, 4, 4)
+        self.pc2 = cfg.sparse(I, D, 8, 4)
         self.pc_woa = cfg.sparse(NH * HD // OG, OR_, 2, 16)
 
     def upload_experts(self):
-        g, dev, expert_fmt = self._get, self.dev, self.expert_fmt
-        self.W13 = _upload_experts(dev, lambda e: torch.cat([g(f"ffn.experts.{e}.w1.weight"),
-                                                             g(f"ffn.experts.{e}.w3.weight")], 0).t(),
-                                   self.n_experts, expert_fmt)
-        self.W2 = _upload_experts(dev, lambda e: g(f"ffn.experts.{e}.w2.weight").t(), self.n_experts, expert_fmt)
+        """Routed experts as one [1, n(+1), k, m] stack each for W13 and W2. With bfp8 experts the shared expert is
+        stacked as expert n and run as a 7th routed expert of weight 1 (S13/S14: saves its two GEMVs and 6 ops)."""
+        g, dev, expert_fmt, n = self._get, self.dev, self.expert_fmt, self.n_experts
+        name = lambda e, w: f"ffn.experts.{e}.{w}.weight" if e < n else f"ffn.shared_experts.{w}.weight"
+        tot = n + self.shared_in_sparse
+        self.W13 = _upload_experts(dev, lambda e: torch.cat([g(name(e, "w1")), g(name(e, "w3"))], 0).t(), tot, expert_fmt)
+        self.W2 = _upload_experts(dev, lambda e: g(name(e, "w2")).t(), tot, expert_fmt)
 
     def _after_experts(self, g, dense_fmt):
         dev = self.dev
-        sh13 = torch.cat([g("ffn.shared_experts.w1.weight"), g("ffn.shared_experts.w3.weight")], 0).t()
-        self.sh13 = tile(sh13, dev, dense_fmt, DR)
-        self.sh2 = tile(g("ffn.shared_experts.w2.weight").t(), dev, dense_fmt, DR)
+        if not self.shared_in_sparse:
+            sh13 = torch.cat([g("ffn.shared_experts.w1.weight"), g("ffn.shared_experts.w3.weight")], 0).t()
+            self.sh13 = tile(sh13, dev, dense_fmt, DR)
+            self.sh2 = tile(g("ffn.shared_experts.w2.weight").t(), dev, dense_fmt, DR)
         self.limit = 10.0
         self.route_scale = 1.5
 
     def load_state(self, state, pos):
         """Window KV cache from the reference layer's state (as it is before the decode step at `pos`)."""
         win = state["attn.window_kv_cache"][0]            # [128, 512], slot t % 128 holds position t
-        self.kcache = tile(win, self.dev, ttnn.bfloat16, L1)
+        # [1, 1, 160, 512]: 128 ring slots + 32 zero rows, so the sink column (128) has a zero value row and the
+        # cache is both K and V of the attention without any concat (S14)
+        self.kcache = tile(torch.cat([win.float(), torch.zeros(32, HD)]).view((self.win + 32) // 32, 1, 32, HD), self.dev,
+                           ttnn.bfloat16, L1)
         self.pos = pos
 
     def step_tensors(self):
@@ -170,15 +190,30 @@ class Layer:
         if getattr(self, "_st_pos", None) != self.pos:
             C, S, Ci, Si = self.rope_host
             p, dev = self.pos, self.dev
-            st = dict(rope=(tile(C[p:p + 1].expand(NH, HD), dev), tile(S[p:p + 1].expand(NH, HD), dev),
+            sc = HD ** -0.5                           # softmax scale folded into q's rope rows (rope is linear)
+            valid = min(p + 1, self.win)              # ring slots holding a position <= p
+            mask = torch.zeros(NH, self.win + 32); mask[:, valid:self.win] = -1e30
+            mask[:, self.win] = self.sink; mask[:, self.win + 1:] = -1e30
+            st = dict(rope=(tile(C[p:p + 1].expand(NH, HD) * sc, dev), tile(S[p:p + 1].expand(NH, HD) * sc, dev),
                             tile(pad_rows(C[p:p + 1]), dev), tile(pad_rows(S[p:p + 1]), dev),
-                            tile(Ci[p:p + 1].expand(NH, HD), dev), tile(Si[p:p + 1].expand(NH, HD), dev)))
+                            tile(Ci[p:p + 1].expand(NH, HD), dev), tile(Si[p:p + 1].expand(NH, HD), dev)),
+                      mask=tile(mask, dev),
+                      pos=ttnn.from_torch(torch.tensor([p], dtype=torch.int32), dtype=ttnn.int32, device=dev))
             if not hasattr(self, "_const"):
-                sinkm = torch.full((NH, 32), -1e30); sinkm[:, 0] = self.sink
-                self._const = dict(sink=tile(sinkm, dev), zeros_v=tile(torch.zeros(32, HD), dev),
+                core1 = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+                self._const = dict(kv_shard=ttnn.create_sharded_memory_config((32, HD), core1, ttnn.ShardStrategy.HEIGHT,
+                                                                               use_height_and_width_as_shard_shape=True),
+                                   page_table=ttnn.from_torch(torch.arange(self.win // 32, dtype=torch.int32).view(1, -1),
+                                                              dtype=ttnn.int32, device=dev),   # ring = 4 blocks of 32
                                    gate_bias=ttnn.slice(tile(pad_rows(self.gate_bias[None]), dev, ttnn.float32), (0, 0), (1, E)),
-                                   sp=ttnn.to_layout(tile(torch.zeros(1, 1, 1, self.n_experts), dev),
-                                                     ttnn.ROW_MAJOR_LAYOUT),
+                                   sp=ttnn.from_torch(torch.zeros(1, 1, 1, self.n_experts + self.shared_in_sparse),
+                                                      dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
+                                   bias_tab=_bias_table(self.gate_bias, dev),
+                                   ones2=tile(torch.cat([torch.ones(2, 32), torch.zeros(30, 32)]), dev, ttnn.float32),
+                                   shared_idx=ttnn.from_torch(torch.full((1, 1, 1, 1), self.n_experts, dtype=torch.int32),
+                                                              dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
+                                   one_w=ttnn.from_torch(torch.ones(1, 1, 1, 1), dtype=ttnn.bfloat16,
+                                                         layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
                                    sp8=ttnn.from_torch(torch.ones(1, 1, 1, OG), dtype=ttnn.bfloat16,
                                                        layout=ttnn.ROW_MAJOR_LAYOUT, device=dev),
                                    idx8=ttnn.from_torch(torch.arange(OG).view(1, 1, 1, OG).int(), dtype=ttnn.uint16,
@@ -206,11 +241,19 @@ class Layer:
         pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(mixes, self.hc[s]["consts"], HC, 20, 1e-6)
         return pre, post, comb
 
+    def mm_hc(self, a, b):
+        """[32, 32] @ [32, 5120] with a fixed 10-core config (S14)."""
+        if not hasattr(self, "_pc_hc"):
+            self._pc_hc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(10, 1), in0_block_w=1, out_subblock_h=1, out_subblock_w=4,
+                per_core_M=1, per_core_N=16, fuse_batch=True, fused_activation=None, mcast_in0=True)
+        return ttnn.matmul(a, b, program_config=self._pc_hc, memory_config=L1, compute_kernel_config=self.cfg.ck_hifi)
+
     def hc_pre(self, H, pre):
         """x = sum_i pre_i H_i as PRE[32x32] @ H."""
         P = ttnn.pad(ttnn.typecast(pre, ttnn.bfloat16), [(0, 31), (0, 32 - HC)], 0.0) if pre.shape[-1] != 32 else pre
         P = ttnn.slice(P, (0, 0), (32, 32))
-        return self.mm(P, H, ck=self.cfg.ck_hifi)
+        return self.mm_hc(P, H)
 
     def hc_post(self, X, H, post, comb):
         """H' [4 rows] = COMB^T @ H + post ⊗ X."""
@@ -219,8 +262,8 @@ class Layer:
         cmT = ttnn.pad(cmT, [(0, 32 - HC), (0, 32 - HC)], 0.0)
         pc = ttnn.transpose(ttnn.typecast(post, ttnn.bfloat16), 0, 1)           # [4, 1]
         pc = ttnn.pad(pc, [(0, 32 - HC), (0, 31)], 0.0)
-        a = self.mm(cmT, H, ck=self.cfg.ck_hifi)
-        b = self.mm(pc, X, ck=self.cfg.ck_hifi)
+        a = self.mm_hc(cmT, H)
+        b = self.mm_hc(pc, X)
         return ttnn.add(a, b, memory_config=L1)
 
     def rope(self, x, C, S):
@@ -236,18 +279,16 @@ class Layer:
         q = self.rope(q, Cq, Sq)
         kv = self.rms(self.mm(x, self.wkv, self.pc["wkv"]), self.kv_norm)
         kv = self.rope(kv, Ck, Sk)                                    # row 0 = this position's KV
-        # window ring: write row 0 of kv into slot pos % win (eager here; a trace uses update_cache)
-        slot = p % self.win
-        kv1 = ttnn.slice(kv, (0, 0), (1, HD))
-        self.kcache = ttnn.concat([ttnn.slice(self.kcache, (0, 0), (slot, HD)), kv1,
-                                   ttnn.slice(self.kcache, (slot + 1, 0), (self.win, HD))], dim=0) if slot else \
-            ttnn.concat([kv1, ttnn.slice(self.kcache, (1, 0), (self.win, HD))], dim=0)
-        Kx = self.kcache                                               # [128, 512]; all slots valid once pos >= 127
+        # window ring: row 0 of kv -> slot pos % 128, position read from a device tensor (trace-safe, S14: 82 -> 12 us)
+        kvs = ttnn.to_memory_config(ttnn.reshape(kv, (1, 1, 32, HD)), st["kv_shard"])
+        ttnn.experimental.paged_update_cache(self.kcache, kvs, update_idxs_tensor=st["pos"],
+                                             cache_position_modulo=self.win, page_table=st["page_table"], block_size=32)
+        Kx = ttnn.reshape(self.kcache, (self.win + 32, HD))            # [160, 512], rows 128.. zero
         logits = ttnn.matmul(q, Kx, transpose_b=True, memory_config=L1, compute_kernel_config=self.cfg.ck_hifi)
-        logits = ttnn.multiply(logits, HD ** -0.5)
-        logits = ttnn.concat([logits, st["sink"]], dim=1)              # [64, 160]
-        prob = ttnn.softmax(logits, dim=-1, memory_config=L1)
-        V = ttnn.concat([Kx, st["zeros_v"]], dim=0)                    # sink column has no value
+        # mask: sink logit in column 128, -inf on 129.. and on ring slots not filled yet
+        prob = ttnn.softmax(ttnn.add(logits, st["mask"]), dim=-1, memory_config=L1,
+                            compute_kernel_config=self.cfg.ck_hifi, numeric_stable=True)
+        V = Kx
         o = self.mm(prob, V, ck=self.cfg.ck_hifi)                      # [64, 512]
         o = self.rope(o, Cqi, Sqi)
         og = ttnn.reshape(o, (1, OG, 1, NH // OG * HD))                # [1, 8, 1, 4096]
@@ -275,39 +316,51 @@ class Layer:
         _, pos = ttnn.topk(key, k, dim=-1)
         return ttnn.gather(ci, -1, pos)
 
+    def route(self, biased):
+        """S10 R1c: exact fp32 top-6 (ttnn.topk on fp32), weights = value - bias[idx] with bias[idx] from a static
+        hi/lo bf16 embedding table (no gather), normalised and scaled. 90 us vs 216 us for the old chain."""
+        st = self.step_tensors()
+        v, idx = ttnn.topk(biased, K, dim=-1)                                          # [1, K] fp32, uint32
+        ir = ttnn.to_layout(ttnn.typecast(idx, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
+        bi = ttnn.typecast(ttnn.embedding(ir, st["bias_tab"], layout=ttnn.TILE_LAYOUT), ttnn.float32)   # [1, K, 32]
+        bi = ttnn.matmul(ttnn.reshape(bi, (K, 32)), st["ones2"], compute_kernel_config=self.cfg.ck_hifi)  # hi + lo
+        bi = ttnn.transpose(ttnn.slice(bi, (0, 0), (K, 1)), -2, -1)                    # [1, K]
+        w = ttnn.subtract(v, bi)
+        w = ttnn.multiply(ttnn.divide(w, ttnn.sum(w, dim=-1, keepdim=True)), self.route_scale, dtype=ttnn.bfloat16)
+        return idx, w
+
     def moe(self, x):
+        st = self.step_tensors()
         xf = ttnn.typecast(ttnn.reshape(ttnn.slice(x, (0, 0), (1, D)), (1, HCNB, 1, D // HCNB)), ttnn.float32)
         logits = ttnn.sum(ttnn.matmul(xf, self.gate3, memory_config=L1, compute_kernel_config=self.cfg.ck_hifi),
                           dim=1, keepdim=True)
         logits = ttnn.reshape(logits, (1, E))
         scores = ttnn.sqrt(ttnn.softplus(logits, beta=1.0, threshold=20.0))
-        biased = ttnn.add(scores, self.step_tensors()["gate_bias"])
-        b1, s1 = biased, scores
-        idx = self.exact_topk(b1, K)
-        # routing weights from the unbiased scores
-        w = ttnn.gather(s1, -1, idx)
-        w = ttnn.multiply(w, ttnn.reciprocal(ttnn.sum(w, dim=-1, keepdim=True)))
-        w = ttnn.typecast(ttnn.multiply(w, self.route_scale), ttnn.bfloat16)
+        idx, w = self.route(ttnn.add(scores, st["gate_bias"]))
         self._last_idx = idx
         idx16 = ttnn.reshape(ttnn.to_layout(ttnn.typecast(idx, ttnn.uint16), ttnn.ROW_MAJOR_LAYOUT), (1, 1, 1, K))
-        sp = self.step_tensors()["sp"]
+        wk = ttnn.reshape(ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT), (1, K, 1, 1))
+        nk = K
+        if self.shared_in_sparse:                                   # shared expert = expert n, weight 1
+            idx16 = ttnn.concat([idx16, st["shared_idx"]], dim=-1)
+            wk = ttnn.concat([wk, st["one_w"]], dim=1)
+            nk = K + 1
         x4 = ttnn.reshape(x, (1, 1, 32, D))
-        h = ttnn.sparse_matmul(x4, self.W13, sparsity=sp, indices=idx16, program_config=self.pc13,
+        h = ttnn.sparse_matmul(x4, self.W13, sparsity=st["sp"], indices=idx16, program_config=self.pc13,
                                is_input_a_sparse=False, is_input_b_sparse=True, memory_config=L1,
                                compute_kernel_config=self.cfg.ck_lofi)
-        h = ttnn.reshape(h, (1, K, 32, 2 * I))
-        gt = ttnn.clamp(ttnn.slice(h, (0, 0, 0, 0), (1, K, 32, I)), max=self.limit)
-        up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, K, 32, 2 * I)), min=-self.limit, max=self.limit)
+        h = ttnn.reshape(h, (1, nk, 32, 2 * I))
+        gt = ttnn.clamp(ttnn.slice(h, (0, 0, 0, 0), (1, nk, 32, I)), max=self.limit)
+        up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, nk, 32, 2 * I)), min=-self.limit, max=self.limit)
         a = ttnn.multiply(ttnn.silu(gt), up)
-        # weights: [1, K] -> [1, K, 1, 1] multiplies each expert's rows
-        wk = ttnn.reshape(ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT), (1, K, 1, 1))
-        a = ttnn.multiply(a, ttnn.to_layout(wk, ttnn.TILE_LAYOUT))
-        y = ttnn.sparse_matmul(a, self.W2, sparsity=sp, indices=idx16, program_config=self.pc2,
+        a = ttnn.multiply(a, ttnn.to_layout(wk, ttnn.TILE_LAYOUT))   # [1, nk, 1, 1] weights each expert's rows
+        y = ttnn.sparse_matmul(a, self.W2, sparsity=st["sp"], indices=idx16, program_config=self.pc2,
                                is_input_a_sparse=True, is_input_b_sparse=True, memory_config=L1,
                                compute_kernel_config=self.cfg.ck_lofi)
-        y = ttnn.reshape(y, (1, K, 32, D))
+        y = ttnn.reshape(y, (1, nk, 32, D))
         y = ttnn.reshape(ttnn.sum(y, dim=1, keepdim=True), (32, D))
-        # shared expert
+        if self.shared_in_sparse:
+            return y
         hs = self.mm(x, self.sh13, self.pc["sh13"])
         gs = ttnn.clamp(ttnn.slice(hs, (0, 0), (32, I)), max=self.limit)
         us = ttnn.clamp(ttnn.slice(hs, (0, I), (32, 2 * I)), min=-self.limit, max=self.limit)
@@ -367,6 +420,14 @@ def _upload_experts(dev, get, n, fmt, chunk=32):
     for p_ in parts:
         ttnn.deallocate(p_)
     return out
+
+
+def _bias_table(bias, dev):
+    """[E, 32] bf16 ROW_MAJOR embedding table: col 0 = bf16(bias), col 1 = bf16(bias - col 0); col0 + col1 = bias to
+    ~16 mantissa bits (ttnn.embedding takes only bf16 tables)."""
+    hi = bias.float().bfloat16().float(); lo = (bias.float() - hi).bfloat16().float()
+    t = torch.zeros(bias.numel(), 32); t[:, 0] = hi; t[:, 1] = lo
+    return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
 
 
 class _Norm:

@@ -25,12 +25,14 @@ lay.load_state(d["state"], P)
 H = tile(pad_rows(d["h_in"][0, 0]), dev)
 PRE = tile(pad_rows(d["pre_in"][0, 0][None]), dev, ttnn.float32)
 lay.step_tensors()
+X = tile(torch.randn(32, D), dev)
+_, post, comb = lay.hc_mix(H, "attn")
 
 calls = []
 stage = ["?"]
 NAMES = ["matmul", "rms_norm", "reshape", "slice", "typecast", "transpose", "pad", "add", "multiply", "subtract",
-         "softmax", "concat", "clamp", "silu", "sqrt", "softplus", "topk", "gather", "sum", "max", "gt", "rsub",
-         "reciprocal", "to_layout", "sparse_matmul"]
+         "softmax", "concat", "clamp", "sqrt", "softplus", "topk", "gather", "sum", "max", "gt", "rsub",
+         "reciprocal", "to_layout", "sparse_matmul", "embedding", "divide", "rsqrt", "mean", "to_memory_config", "silu"]
 orig = {n: getattr(ttnn, n) for n in NAMES}
 orig_sk = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn
 
@@ -49,7 +51,8 @@ ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn = wrap("mhc_split_sinkhorn
 
 for st, fn in [("hc_mix", lambda: lay.hc_mix(H, "attn")), ("hc_pre", lambda: lay.hc_pre(H, PRE)),
                ("attention", lambda: lay.attention(lay.rms(lay.hc_pre(H, PRE), lay.attn_norm))),
-               ("moe", lambda: lay.moe(lay.rms(lay.hc_pre(H, PRE), lay.attn_norm)))]:
+               ("moe", lambda: lay.moe(lay.rms(lay.hc_pre(H, PRE), lay.attn_norm))),
+               ("hc_post", lambda: lay.hc_post(X, H, post, comb))]:
     stage[0] = st
     lay.pos = P
     fn()
