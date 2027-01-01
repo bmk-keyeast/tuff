@@ -32,6 +32,10 @@ Part of the KEYEAST club's Tenstorrent work at Changwon Science High School.
 > is a **model prediction** fed by measured routing, not a measurement on the target host
 > ([`bench/host.sh`](bench/host.sh) measures it once the host is built).
 
+> **DeepSeek-V4.1-Flash-1214 on a real p150a:** [`ds4/`](ds4/) holds measurements **on the card** (not models) and
+> a first decode layer checked against DeepSeek's own `model.py`: one window-attention layer decodes in 1.61 ms
+> (1.52 ms with a weight kept in on-chip SRAM), with the stage benchmarks, rejected alternatives and a red-team review.
+
 > **Second model:** [`glimmer/`](glimmer/) is a C++ engine for **Muse Glimmer 1.5 30B** with its DFlash-2 drafter, running
 > on the p150a alone. Its arithmetic matches the reference on Tenstorrent's Blackhole simulator; it has not run on a card,
 > and its 57 to 78 tokens/s for code is an estimate. Everything below this line is about QFN.

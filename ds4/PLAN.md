@@ -78,3 +78,24 @@ Next, ranked (some ideas from rlewczuk/ttiom.ds41, a single-p150a V4.1 engine; t
 2. Give the expert GEMV the multicast x once, at 2 readers per DRAM bank. ttiom reports 6 experts in ~0.51 ms with an MXFP4 → bfp8 decode kernel, against our 0.58 ms for W13 + W2.
 3. Fuse the HC stage into single programs (ttiom: hc total ~316 µs/layer, mixes 40 µs, sinkhorn 11 µs). Check mhc_split_sinkhorn: ttiom says it reads fp32 as TF32. Here comb rel err is 0.0008 vs our reference.
 4. Compressed layers (ratio 2 and ratio 1): indexer_score_dsa and topk_large_indices with device-side lengths. ttiom's fork adds kv_len_tensor; check whether 0.85 has it.
+
+
+## S10–S19 results (2027-01-02, second optimization round)
+
+Layer 0 decode (trace replay, bfp8 experts): 2008 → **1608 µs** with DRAM weights, **1522 µs** with `wq_b` resident in
+L1. README.md has the charts, the list of rejected alternatives, the red-team review and the ranked ideas.
+
+| Stage | Script | Result |
+|---|---|---|
+| S10 routing | `bench/s10_routing.py` | exact chain 216 µs → fp32 `topk` + hi/lo bf16 `embedding` 90 µs (0/200 wrong); `generalized_moe_gate` 9.6 µs but 192/200 wrong (bf16); host routing 582 µs/layer |
+| S11 fused MoE | `bench/s11_fused_moe.py` | `unified_routed_expert_moe` (ClampedSiluGlu), 6 of 384 experts: 960 µs (235 GB/s), 0 active 19 µs: rejected for decode |
+| S12 expert configs | `bench/s12_expert_sweep.py` | W13 pcn 4 / bw 4: 344 µs (438 GB/s); W2 pcn 8 / bw 4: 181 µs (416 GB/s) |
+| S13 dense configs | `bench/s13_dense_sweep.py` | wq_b 117, wo_b 110, sh13 71, sh2 42, wq_a 28, wkv 22.5 µs |
+| S14 attention | `bench/s14_attn_alternatives.py` | paged ring 82 → 12 µs; sdpa_decode 52.8 µs vs 37 µs (rejected); HiFi4 stable softmax 4× more accurate at the same time; rope_llama refuses head_dim 512 |
+| S15 SRAM weights | `bench/s15_l1_weights.py` | usable L1 139 MiB; width-sharded: wq_b 29 µs (1.5 TB/s), wo_b 54, sh13 37; small GEMVs unchanged |
+| S16 HC mix | `bench/s16_hc_mix.py` | K-split with fewer ops 114 → 98 µs; matmul-only variants 172–266 µs (rejected); Sinkhorn needs all 20 iterations |
+| S17 rope / reshapes | `bench/s17_rope_reshape.py` | rope as x @ R_p 29 → 16 µs; ROW_MAJOR reshapes no gain |
+| S18 MoE small ops | `bench/s18_moe_small.py` | gate direct GEMV 113 → 31 µs; silu fused into multiply 49 → 44 µs |
+| S19 multi-token | `bench/s19_multitoken.py` | dense GEMV flat for 1–32 rows; +85 µs per extra expert; MTP estimate 1.5–1.9× |
+| Validation | `engine/test_steps.py` | 12 steps across the ring wrap, PCC ≥ 0.9988; expert flips 3/12 = same rate as between the two CPU references |
+| FP4 storage | (host check) | 0 % of 16×16 faces exact in bfp4; MXFP4 unpack is Quasar-only: FP4 direct decode is a capacity lever only |
