@@ -1,0 +1,47 @@
+{
+ "expert_w13/bf16/default": {
+  "us": 106.50853000015559,
+  "GBps": 221.51239905353626,
+  "pcc": 0.9998325109481812,
+  "MB": 23.59296
+ },
+ "expert_w13/bf16/dram_shard": {
+  "us": 68.40979000116931,
+  "GBps": 344.8769540090202,
+  "pcc": 0.9998366236686707,
+  "MB": 23.59296
+ },
+ "expert_w13/bf16/dram_shard_w2": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp:177: in1_shard_width_tiles % wo"
+ },
+ "expert_w13/bfp8/default": {
+  "us": 106.59901999815702,
+  "GBps": 117.57856685940166,
+  "pcc": 0.9998188018798828,
+  "MB": 12.53376
+ },
+ "expert_w13/bfp8/dram_shard": {
+  "us": 67.91082999825448,
+  "GBps": 184.56202052488763,
+  "pcc": 0.9998229146003723,
+  "MB": 12.53376
+ },
+ "expert_w13/bfp8/dram_shard_w2": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp:177: in1_shard_width_tiles % wo"
+ },
+ "expert_w13/bfp4/default": {
+  "us": 107.03583999884358,
+  "GBps": 61.99344070240109,
+  "pcc": 0.9935835599899292,
+  "MB": 6.63552
+ },
+ "expert_w13/bfp4/dram_shard": {
+  "us": 68.04410000086136,
+  "GBps": 97.51793322148433,
+  "pcc": 0.9935325384140015,
+  "MB": 6.63552
+ },
+ "expert_w13/bfp4/dram_shard_w2": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp:177: in1_shard_width_tiles % wo"
+ }
+}

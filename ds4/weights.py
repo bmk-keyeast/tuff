@@ -1,0 +1,65 @@
+"""DeepSeek-V4.1-Flash-1214 checkpoint reader: tensors by name, dequantized to float32.
+
+Experts:   int8 (two e2m1 per byte, low nibble first) + e8m0 scale per 32 along `in`.
+Dense:     float8_e4m3 + e8m0 scale per 32x32 block (wo_a included; the reference dequantizes it to bf16).
+Others:    bf16 / f32 as stored.
+Reads with safetensors' mmap, so only the bytes of the tensors asked for are touched.
+"""
+import json, os
+import torch
+from safetensors import safe_open
+
+ROOT = os.environ.get("DS4_ROOT", "/mnt/data500/dsv41-1214")
+FP4_TABLE = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+
+
+class Checkpoint:
+    def __init__(self, root=ROOT):
+        self.root = root
+        self.map = json.load(open(os.path.join(root, "model.safetensors.index.json")))["weight_map"]
+        self.cfg = json.load(open(os.path.join(root, "config.json")))["text_config"]
+        self._files = {}
+
+    def has(self, name):
+        f = self.map.get(name)
+        return f is not None and os.path.exists(os.path.join(self.root, f))
+
+    def _open(self, fname):
+        if fname not in self._files:
+            self._files[fname] = safe_open(os.path.join(self.root, fname), framework="pt")
+        return self._files[fname]
+
+    def raw(self, name):
+        return self._open(self.map[name]).get_tensor(name)
+
+    def get(self, name):
+        """float32, dequantized. `name` is the weight's name (…weight), its scale is found by itself."""
+        t = self.raw(name)
+        sname = name[: -len("weight")] + "scale" if name.endswith("weight") else None
+        if sname and sname in self.map:
+            s = self.raw(sname).float()
+            if t.dtype == torch.int8:
+                return fp4_dequant(t, s)
+            if t.dtype == torch.float8_e4m3fn:
+                return fp8_dequant(t, s)
+        return t.float()
+
+    def fp4_parts(self, name):
+        """(codes uint8 [out, in] 0..15, scale exponent int16 [out, in/32]) of an FP4 expert weight."""
+        t = self.raw(name).view(torch.uint8)
+        codes = torch.stack([t & 0x0F, t >> 4], dim=-1).flatten(-2)
+        s = self.raw(name[: -len("weight")] + "scale")
+        exp = s.view(torch.uint8).to(torch.int16) - 127
+        return codes, exp
+
+
+def fp4_dequant(t, s):
+    u = t.view(torch.uint8)
+    v = torch.stack([FP4_TABLE[(u & 0x0F).long()], FP4_TABLE[(u >> 4).long()]], dim=-1).flatten(-2)
+    return (v.unflatten(-1, (-1, 32)) * s.unsqueeze(-1)).flatten(-2)
+
+
+def fp8_dequant(t, s):
+    out, inn = t.shape
+    bo, bi = out // s.shape[0], inn // s.shape[1]
+    return (t.float().unflatten(0, (-1, bo)).unflatten(-1, (-1, bi)) * s[:, None, :, None]).flatten(2).flatten(0, 1)

@@ -1,0 +1,146 @@
+{
+ "expert_w13/bf16/default": {
+  "us": 106.51095999946847,
+  "GBps": 221.50734534847624,
+  "pcc": 0.9998335838317871,
+  "MB": 23.59296
+ },
+ "expert_w13/bf16/dram_shard_w1": {
+  "us": 68.34689000015715,
+  "GBps": 345.1943460769869,
+  "pcc": 0.9998338222503662,
+  "MB": 23.59296
+ },
+ "expert_w13/bf16/dram_shard_w3": {
+  "us": 79.17034999991301,
+  "GBps": 298.0024718853197,
+  "pcc": 0.9998344779014587,
+  "MB": 23.59296
+ },
+ "expert_w13/bf16/dram_shard_w9": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w13/bfp8/default": {
+  "us": 106.6576600010194,
+  "GBps": 117.51392258071486,
+  "pcc": 0.9998159408569336,
+  "MB": 12.53376
+ },
+ "expert_w13/bfp8/dram_shard_w1": {
+  "us": 68.22358999897915,
+  "GBps": 183.71592582840546,
+  "pcc": 0.9998196959495544,
+  "MB": 12.53376
+ },
+ "expert_w13/bfp8/dram_shard_w3": {
+  "us": 78.87707999998383,
+  "GBps": 158.90243401508485,
+  "pcc": 0.9998190402984619,
+  "MB": 12.53376
+ },
+ "expert_w13/bfp8/dram_shard_w9": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w13/bfp4/default": {
+  "us": 107.05552999979773,
+  "GBps": 61.98203866733963,
+  "pcc": 0.9935588836669922,
+  "MB": 6.63552
+ },
+ "expert_w13/bfp4/dram_shard_w1": {
+  "us": 67.87859000041863,
+  "GBps": 97.75571354618704,
+  "pcc": 0.9935150146484375,
+  "MB": 6.63552
+ },
+ "expert_w13/bfp4/dram_shard_w3": {
+  "us": 79.16534000059983,
+  "GBps": 83.81849935779628,
+  "pcc": 0.9935882687568665,
+  "MB": 6.63552
+ },
+ "expert_w13/bfp4/dram_shard_w9": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bf16/default": {
+  "us": 63.07406999894738,
+  "GBps": 374.0516507083455,
+  "pcc": 0.9998642802238464,
+  "MB": 23.59296
+ },
+ "expert_w2/bf16/dram_shard_w1": {
+  "us": 66.23702000069898,
+  "GBps": 356.1899372850866,
+  "pcc": 0.9998451471328735,
+  "MB": 23.59296
+ },
+ "expert_w2/bf16/dram_shard_w2": {
+  "us": 66.03151000035723,
+  "GBps": 357.29850793768554,
+  "pcc": 0.9998447895050049,
+  "MB": 23.59296
+ },
+ "expert_w2/bf16/dram_shard_w4": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bf16/dram_shard_w5": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bf16/dram_shard_w10": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp8/default": {
+  "us": 59.299649999502435,
+  "GBps": 211.36313620915413,
+  "pcc": 0.9998462200164795,
+  "MB": 12.53376
+ },
+ "expert_w2/bfp8/dram_shard_w1": {
+  "us": 64.71499000099357,
+  "GBps": 193.67630281342187,
+  "pcc": 0.9998304843902588,
+  "MB": 12.53376
+ },
+ "expert_w2/bfp8/dram_shard_w2": {
+  "us": 65.59971000115183,
+  "GBps": 191.06425927462067,
+  "pcc": 0.9998302459716797,
+  "MB": 12.53376
+ },
+ "expert_w2/bfp8/dram_shard_w4": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp8/dram_shard_w5": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp8/dram_shard_w10": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp4/default": {
+  "us": 59.280190000663424,
+  "GBps": 111.93486390522263,
+  "pcc": 0.9936820864677429,
+  "MB": 6.63552
+ },
+ "expert_w2/bfp4/dram_shard_w1": {
+  "us": 63.10329999905661,
+  "GBps": 105.15329626341571,
+  "pcc": 0.993613600730896,
+  "MB": 6.63552
+ },
+ "expert_w2/bfp4/dram_shard_w2": {
+  "us": 66.05472000046575,
+  "GBps": 100.45489557677655,
+  "pcc": 0.9935683608055115,
+  "MB": 6.63552
+ },
+ "expert_w2/bfp4/dram_shard_w4": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp4/dram_shard_w5": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ },
+ "expert_w2/bfp4/dram_shard_w10": {
+  "error": "TT_FATAL @ /project/ttnn/cpp/ttnn/operations/matmul/device/utilities/matmul_utilities.cpp:467: workers_per_bank >= 1 && workers_per_bank <= 3"
+ }
+}
