@@ -123,12 +123,13 @@ class Layer:
         self.wo_b = tile(g("attn.wo_b.weight").t(), dev, dense_fmt, DR)
         self.sink = g("attn.attn_sink")                               # [64]
         C, S, J = rope_tables(ref_blk.attn.freqs_cis)
+        self.J_host = J
         Ci, Si, _ = rope_tables(ref_blk.attn.freqs_cis, inverse=True)
         self.rope_host = (C, S, Ci, Si)
         self.J = tile(J, dev)
         self.win = ref_blk.attn.window_size
         # --- MoE
-        self.gate3 = tile(g("ffn.gate.weight").t().reshape(HCNB, D // HCNB, E).unsqueeze(0), dev, ttnn.bfloat16, DR)  # exact: stored bf16
+        self.gate_w = tile(g("ffn.gate.weight").t(), dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
         self.gate_bias = g("ffn.gate.bias")
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
@@ -140,7 +141,7 @@ class Layer:
         # per-core N / in0_block_w from the S13 (dense) and S12 (sparse) sweeps
         self.pc = {n: cfg.gemv(k, m, pcn, bw) for n, (k, m, pcn, bw) in dict(
             wq_a=(D, QR, 2, 16), wq_b=(QR, NH * HD, 16, 2), wkv=(D, HD, 2, 16), wo_b=(OG * OR_, D, 5, 4),
-            sh13=(D, 2 * I, 9, 8), sh2=(I, D, 4, 8)).items()}
+            sh13=(D, 2 * I, 9, 8), sh2=(I, D, 4, 8), gate=(D, E, 2, 16)).items()}
         # weights kept resident in on-chip SRAM, width-sharded so each core reads its own slice (S15: wq_b 120 -> 29 us,
         # wo_b 110 -> 54 us). Only worth it when the card holds few layers: usable L1 is ~139 MiB per card.
         for name, pcn in (("wq_b", 16), ("wo_b", 2)):   # wo_b on 80 cores: 0.53 + 0.66 MiB per core with wq_b
@@ -194,9 +195,9 @@ class Layer:
             valid = min(p + 1, self.win)              # ring slots holding a position <= p
             mask = torch.zeros(NH, self.win + 32); mask[:, valid:self.win] = -1e30
             mask[:, self.win] = self.sink; mask[:, self.win + 1:] = -1e30
-            st = dict(rope=(tile(C[p:p + 1].expand(NH, HD) * sc, dev), tile(S[p:p + 1].expand(NH, HD) * sc, dev),
-                            tile(pad_rows(C[p:p + 1]), dev), tile(pad_rows(S[p:p + 1]), dev),
-                            tile(Ci[p:p + 1].expand(NH, HD), dev), tile(Si[p:p + 1].expand(NH, HD), dev)),
+            Jh = self.J_host
+            R = lambda c, s_: torch.diag(c) + Jh * s_.view(1, -1)        # diag(C) + J diag(S)
+            st = dict(rope=(tile(R(C[p], S[p]) * sc, dev), tile(R(C[p], S[p]), dev), tile(R(Ci[p], Si[p]), dev)),
                       mask=tile(mask, dev),
                       pos=ttnn.from_torch(torch.tensor([p], dtype=torch.int32), dtype=ttnn.int32, device=dev))
             if not hasattr(self, "_const"):
@@ -232,12 +233,12 @@ class Layer:
     def hc_mix(self, H, s):
         """mixes -> (PRE tile, POST column tile, COMB^T tile) for sublayer s."""
         # rms(flat) @ fn^T with K split over HCNB cores: x [1, HCNB, 1, 512] @ fn3 [1, HCNB, 512, 24], then sum
+        # (S16 M0b: bf16 x straight into the fp32 matmul, squares as fp32, one sum over both dims: 114 -> 98 us)
         x = ttnn.reshape(ttnn.slice(H, (0, 0), (HC, D)), (1, HCNB, 1, HC * D // HCNB))
-        x = ttnn.typecast(x, ttnn.float32)
-        m = ttnn.sum(ttnn.matmul(x, self.hc[s]["fn3"], memory_config=L1, compute_kernel_config=self.cfg.ck_hifi),
-                     dim=1, keepdim=True)
-        ss = ttnn.sum(ttnn.sum(ttnn.multiply(x, x), dim=-1, keepdim=True), dim=1, keepdim=True)
-        mixes = ttnn.reshape(ttnn.multiply(m, ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / (HC * D)), 1e-20))), (1, 24))
+        m = ttnn.sum(ttnn.matmul(x, self.hc[s]["fn3"], memory_config=L1, compute_kernel_config=self.cfg.ck_hifi,
+                                 dtype=ttnn.float32), dim=1, keepdim=True)
+        ss = ttnn.sum(ttnn.multiply(x, x, dtype=ttnn.float32), dim=[1, 3], keepdim=True, scalar=1.0 / (HC * D))
+        mixes = ttnn.reshape(ttnn.multiply(m, ttnn.rsqrt(ttnn.add(ss, 1e-20))), (1, 24))
         pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(mixes, self.hc[s]["consts"], HC, 20, 1e-6)
         return pre, post, comb
 
@@ -266,19 +267,27 @@ class Layer:
         b = self.mm_hc(pc, X)
         return ttnn.add(a, b, memory_config=L1)
 
-    def rope(self, x, C, S):
-        return ttnn.add(ttnn.multiply(x, C), ttnn.multiply(self.mm(x, self.J, ck=self.cfg.ck_hifi), S))
+    def rope(self, x, R):
+        """rope(x) = x @ R_p, R_p = diag(C_p) + J diag(S_p): one matmul instead of 4 ops (S17: 29 -> 16 us). R_p is built
+        once per token (on the card: 21 us) and shared by every layer with the same rope table."""
+        rows = x.shape[0]
+        key = "_pc_rope%d" % rows
+        if not hasattr(self, key):
+            setattr(self, key, ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(8, 1), in0_block_w=4, out_subblock_h=1, out_subblock_w=2,
+                per_core_M=rows // 32, per_core_N=2, transpose_mcast=False, fused_activation=None))
+        return ttnn.matmul(x, R, program_config=getattr(self, key), memory_config=L1, compute_kernel_config=self.cfg.ck_hifi)
 
     def attention(self, x):
         st = self.step_tensors()
         p = self.pos
-        Cq, Sq, Ck, Sk, Cqi, Sqi = st["rope"]
+        Rq, Rk, Ri = st["rope"]
         qr = self.rms(self.mm(x, self.wq_a, self.pc["wq_a"]), self.q_norm)
         q = self.mm(qr, self.wq_b, self.pc["wq_b"])                   # [32(1), 32768]
         q = ttnn.reshape(ttnn.slice(q, (0, 0), (1, NH * HD)), (NH, HD))
-        q = self.rope(q, Cq, Sq)
+        q = self.rope(q, Rq)
         kv = self.rms(self.mm(x, self.wkv, self.pc["wkv"]), self.kv_norm)
-        kv = self.rope(kv, Ck, Sk)                                    # row 0 = this position's KV
+        kv = self.rope(kv, Rk)                                       # row 0 = this position's KV
         # window ring: row 0 of kv -> slot pos % 128, position read from a device tensor (trace-safe, S14: 82 -> 12 us)
         kvs = ttnn.to_memory_config(ttnn.reshape(kv, (1, 1, 32, HD)), st["kv_shard"])
         ttnn.experimental.paged_update_cache(self.kcache, kvs, update_idxs_tensor=st["pos"],
@@ -290,7 +299,7 @@ class Layer:
                             compute_kernel_config=self.cfg.ck_hifi, numeric_stable=True)
         V = Kx
         o = self.mm(prob, V, ck=self.cfg.ck_hifi)                      # [64, 512]
-        o = self.rope(o, Cqi, Sqi)
+        o = self.rope(o, Ri)
         og = ttnn.reshape(o, (1, OG, 1, NH // OG * HD))                # [1, 8, 1, 4096]
         og = ttnn.pad(og, [(0, 0), (0, 0), (0, 31), (0, 0)], 0.0)
         y = ttnn.sparse_matmul(og, self.wo_a, sparsity=self._const["sp8"], indices=self._const["idx8"],
@@ -331,10 +340,9 @@ class Layer:
 
     def moe(self, x):
         st = self.step_tensors()
-        xf = ttnn.typecast(ttnn.reshape(ttnn.slice(x, (0, 0), (1, D)), (1, HCNB, 1, D // HCNB)), ttnn.float32)
-        logits = ttnn.sum(ttnn.matmul(xf, self.gate3, memory_config=L1, compute_kernel_config=self.cfg.ck_hifi),
-                          dim=1, keepdim=True)
-        logits = ttnn.reshape(logits, (1, E))
+        # gate: direct GEMV, fp32 accumulate + fp32 output (S18: 113 -> 31 us vs the K-split)
+        logits = ttnn.slice(ttnn.matmul(x, self.gate_w, program_config=self.pc["gate"], memory_config=L1,
+                                        compute_kernel_config=self.cfg.ck_hifi, dtype=ttnn.float32), (0, 0), (1, E))
         scores = ttnn.sqrt(ttnn.softplus(logits, beta=1.0, threshold=20.0))
         idx, w = self.route(ttnn.add(scores, st["gate_bias"]))
         self._last_idx = idx
@@ -352,7 +360,7 @@ class Layer:
         h = ttnn.reshape(h, (1, nk, 32, 2 * I))
         gt = ttnn.clamp(ttnn.slice(h, (0, 0, 0, 0), (1, nk, 32, I)), max=self.limit)
         up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, nk, 32, 2 * I)), min=-self.limit, max=self.limit)
-        a = ttnn.multiply(ttnn.silu(gt), up)
+        a = ttnn.multiply(gt, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])    # silu fused (S18)
         a = ttnn.multiply(a, ttnn.to_layout(wk, ttnn.TILE_LAYOUT))   # [1, nk, 1, 1] weights each expert's rows
         y = ttnn.sparse_matmul(a, self.W2, sparsity=st["sp"], indices=idx16, program_config=self.pc2,
                                is_input_a_sparse=True, is_input_b_sparse=True, memory_config=L1,

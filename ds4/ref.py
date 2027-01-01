@@ -114,10 +114,22 @@ def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale, chunk=64):
     return o
 
 
-def import_reference(root=ROOT):
+def _no_act_quant(x, *a, inplace=False, **k):
+    return x if inplace else (x, None)
+
+
+def _no_fp4_act_quant(x, *a, **k):
+    return x
+
+
+def import_reference(root=ROOT, act_quant_on=True):
+    """act_quant_on=False: activations stay in full precision (no FP8/FP4 activation emulation), i.e. the ideal math
+    the card approximates with bf16, to separate the card's own error from the checkpoint's activation quantization."""
     kernel = types.ModuleType("kernel")
     for f in (act_quant, fp4_act_quant, fp4_gemm, fp8_gemm, hc_split_sinkhorn, sparse_attn):
         setattr(kernel, f.__name__, f)
+    if not act_quant_on:
+        kernel.act_quant, kernel.fp4_act_quant = _no_act_quant, _no_fp4_act_quant
     ip = types.ModuleType("image_processor")
     ip.IMAGE, ip.IMAGE_END, ip.IMAGE_NEW_LINE, ip.IMAGE_START = 0, 1, 2, 3
     vision = types.ModuleType("vision")
@@ -190,17 +202,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--layers", default="0,2,3")
     ap.add_argument("--prefill", type=int, default=200)
+    ap.add_argument("--steps", type=int, default=1, help="decode steps (extra ones saved in out['steps'])")
+    ap.add_argument("--no-actquant", action="store_true", help="no FP8/FP4 activation quantization")
     a = ap.parse_args()
     torch.set_default_dtype(torch.float32)
     torch.set_num_threads(os.cpu_count())
-    M = import_reference()
+    M = import_reference(act_quant_on=not a.no_actquant)
     args = make_args(M)
     ck = Checkpoint()
     Ls = [int(x) for x in a.layers.split(",")]
     blocks_ = {L: load_block(M, args, ck, L) for L in Ls}
-    ids = tokens(a.prefill)
+    ids = tokens(a.prefill + a.steps - 1)
     emb = ck.raw("embed.weight")[ids].float()                  # [P+1, 5120]
     out = {"layers": Ls, "prefill": a.prefill, "ids": ids, "steps": {}}
+
+    gate_idx = {}
+    for L in Ls:                                   # record the routed experts of the last token of every call
+        blocks_[L].ffn.gate.register_forward_hook(
+            lambda m, i, o, L=L: gate_idx.__setitem__(L, o[1].reshape(-1, o[1].shape[-1])[-1].clone()))
 
     def run(x, start):
         h = x.view(1, x.shape[0], 1, -1).repeat(1, 1, args.hc_mult, 1)
@@ -213,13 +232,18 @@ def main():
             with torch.inference_mode():
                 h, pre_mix = blocks_[L](h, start, pre_mix, None)
             rec[L]["h_out"], rec[L]["pre_out"] = h.clone(), pre_mix.clone()
+            if L in gate_idx:
+                rec[L]["experts"] = gate_idx[L]
             print(f"layer {L} start {start}: |h| {h.norm():.3e}", flush=True)
         return rec
 
     run(emb[: a.prefill], 0)
     out["decode"] = run(emb[a.prefill: a.prefill + 1], a.prefill)
+    for t in range(1, a.steps):              # later steps: inputs/outputs only (the card carries its own caches)
+        r = run(emb[a.prefill + t: a.prefill + t + 1], a.prefill + t)
+        out["steps"][a.prefill + t] = {L: {k: v for k, v in r[L].items() if k != "state"} for L in r}
     os.makedirs(os.path.join(os.path.dirname(__file__), "results"), exist_ok=True)
-    path = os.path.join(os.path.dirname(__file__), "results", f"ref_L{'_'.join(map(str, Ls))}_p{a.prefill}.pt")
+    path = os.path.join(os.path.dirname(__file__), "results", f"ref_L{'_'.join(map(str, Ls))}_p{a.prefill}" + (f"_s{a.steps}" if a.steps > 1 else "") + ("_noaq" if a.no_actquant else "") + ".pt")
     torch.save(out, path)
     print("saved", path)
 
