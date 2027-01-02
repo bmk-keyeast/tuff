@@ -45,6 +45,7 @@ def _cb(i, fmt, page, n, cores):
 class HcMix:
     """coef = f(H) for one sublayer: fn [24, 4 D] float32, base [24], scale [3]."""
     NW = 32
+    BUSY = NW + 1                                       # cores used, from (0, 0) row by row
 
     def __init__(self, dev, fn, base, scale, tokens=1, hc=4):
         self.dev, self.T, self.D = dev, tokens, fn.shape[1] // hc
@@ -59,7 +60,8 @@ class HcMix:
         self.root = ttnn.CoreRangeSet({ttnn.CoreRange(r, r)})
         self.root_noc = dev.worker_core_from_logical_core(r)
 
-    def __call__(self, H):
+    def __call__(self, H, extra=()):
+        """extra: kernels for the cores this op leaves idle (native_ops.Prefetch)."""
         T, N, F32, BF16 = self.T, self.nt, ttnn.float32, ttnn.bfloat16
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 3, 32, 32]), BF16, ttnn.TILE_LAYOUT, self.dev, L1)
         cbs = [_cb(3, F32, 4096, T, self.all), _cb(0, BF16, 2048, N, self.workers), _cb(1, F32, 4096, N, self.workers),
@@ -76,7 +78,7 @@ class HcMix:
               _kern("hc_mix_worker_compute.cpp", self.workers, [N], ttnn.RuntimeArgs(), _cfg()),
               _kern("hc_mix_root.cpp", self.root, [T, self.NW] + acc(out), ro, ttnn.WriterConfigDescriptor()),
               _kern("hc_mix_root_compute.cpp", self.root, [T], ttnn.RuntimeArgs(), _cfg(to_dest=(3, 6)))]
-        return ttnn.generic_op([H, self.fn, out], ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[
+        return ttnn.generic_op([H, self.fn, out], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[
             ttnn.SemaphoreDescriptor(id=0, core_ranges=self.all, initial_value=0)]))
 
 

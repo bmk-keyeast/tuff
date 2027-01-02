@@ -140,10 +140,12 @@ class NativeGemv:
 
 class Prefetch:
     """SRAM as a prefetch buffer: while an op that leaves DRAM idle runs on some cores, the other cores copy the first pages of
-    their share of the next FP8 matrix into their own L1. attach(program, busy) adds that copy to the op's program; the GEMV
-    (`target`, an Fp8Dense) then reads those pages locally and only the rest from DRAM. One buffer serves all targets in turn."""
+    their share of the next FP8 matrix into their own L1. kernel() is that copy, passed to the op as `extra`; the GEMV
+    (`target`, an Fp8Dense) then reads those pages locally and only the rest from DRAM. One buffer serves all layers and targets in
+    turn. HCW / ATT: pages per idle core copied for wq_b in each HC op, for wo_b in the attention op (S29)."""
+    HCW, ATT = 32, 32
 
-    def __init__(self, dev, pages):
+    def __init__(self, dev, pages=64):
         self.dev, self.pages = dev, pages
         G = dev.compute_with_storage_grid_size(); nc = G.x * G.y
         self.grid = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
@@ -264,6 +266,7 @@ class WindowAttention:
         G = dev.compute_with_storage_grid_size()
         self.nb = heads // 16
         self.xy = [ttnn.CoreCoord(i % G.x, i // G.x) for i in range(tokens * self.nb)]
+        self.BUSY = len(self.xy)
         self.cores = ttnn.num_cores_to_corerangeset(len(self.xy), G, row_wise=True)
         # written by the op, zero elsewhere for ever (rows of absent tokens must stay finite)
         self.out = ttnn.from_torch(torch.zeros(1, groups, 32, self.hg * dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -275,8 +278,9 @@ class WindowAttention:
             r[q % self.slots] = kv[q % self.win]
         return ttnn.from_torch(r, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.L1_MEMORY_CONFIG)
 
-    def __call__(self, q, kv, ring, pos):
-        """q [tokens * heads, dim] tiles, kv [32, dim] (row t), pos: uint32 [1, 8] row-major device tensor."""
+    def __call__(self, q, kv, ring, pos, extra=()):
+        """q [tokens * heads, dim] tiles, kv [32, dim] (row t), pos: uint32 [1, 8] row-major device tensor. extra: kernels for
+        the cores this op leaves idle (Prefetch)."""
         KT, T, ST = self.KT, self.T, self.slots // 32
         half = ttnn.TileDescriptor(16, 32, False)
         def cb(i, fmt, page, n, h=True):
@@ -306,5 +310,5 @@ class WindowAttention:
         ks = [kern("attn_reader.cpp", [T, self.slots, self.win, KT, self.rt] + sum((acc(x) for x in rd), []), rr, ttnn.ReaderConfigDescriptor()),
               kern("attn_writer.cpp", [T, self.slots, KT, self.hg] + sum((acc(x) for x in wr), []), rw, ttnn.WriterConfigDescriptor()),
               kern("attn_compute.cpp", [KT, ST, self.rt], rc, cfg)]
-        return ttnn.generic_op(rd + [self.out], ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[
+        return ttnn.generic_op(rd + [self.out], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[
             ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]))

@@ -6,14 +6,15 @@ from common import open_dev, time_trace, save
 from weights import Checkpoint
 import ref as R
 from layer import Cfg, Layer, tile
+from native_ops import Prefetch
 rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L0_p120_s12_noaq.pt"), weights_only=False)
 L, P = rec["layers"][0], rec["prefill"]; torch.set_default_dtype(torch.float32)
 M = R.import_reference(); args = R.make_args(M); ck = Checkpoint(); blk = R.load_block(M, args, ck, L)
 steps = {P: rec["decode"][L]}; steps.update({p: v[L] for p, v in rec["steps"].items()})
-dev = open_dev(); cfg = Cfg(dev); res = {}; base = None
+dev = open_dev(); cfg = Cfg(dev); res = {}; base = None; pf = None if "noprefetch" in sys.argv else Prefetch(dev)
 pcc = lambda a, b: torch.corrcoef(torch.stack([a.flatten().float(), b.flatten().float()]))[0, 1].item()
-for T in [int(a) for a in sys.argv[1:]] or (1, 2, 3, 4, 6):
-    lay = Layer(cfg, ck, L, blk, expert_fmt="fp4", dense_fmt="fp8", tokens=T, load_experts=base is None)
+for T in [int(a) for a in sys.argv[1:] if a.isdigit()] or (1, 2, 3, 4, 6):
+    lay = Layer(cfg, ck, L, blk, expert_fmt="fp4", dense_fmt="fp8", tokens=T, load_experts=base is None, prefetch=pf)
     if base is not None: lay.share_experts(base)
     lay.load_state(rec["decode"][L]["state"], P); worst = 1.0; wrong = 0; slots = []
     for p0 in range(P, P + 12 - T + 1, T):
@@ -30,5 +31,6 @@ for T in [int(a) for a in sys.argv[1:]] or (1, 2, 3, 4, 6):
     res[f"T{T}"] = dict(us=t, attention_us=ta, moe_us=tm, per_token_us=t / T, worst_pcc=worst, wrong_experts=wrong, experts_read_last=slots[-1], experts_read_mean=sum(slots) / len(slots))
     print(f"T={T}: {t:7.1f} us ({t / T:6.1f}/token)  attention {ta:6.1f}  moe {tm:6.1f}  distinct experts {slots} of {6 * T}   worst PCC {worst:.5f}, wrong experts {wrong}", flush=True)
     if base is None: base = lay
+    if pf: [ttnn.deallocate(t) for t in (lay.hc["attn"].fn, lay.hc["ffn"].fn, lay.attn.table)]
     for w in (lay.wqkv, lay.wq_b, lay.wo_a, lay.wo_b): ttnn.deallocate(w.w)
-save("s26_multitoken.json", res); ttnn.close_device(dev)
+save("s26_multitoken_noprefetch.json" if pf is None else "s26_multitoken.json", res); ttnn.close_device(dev)

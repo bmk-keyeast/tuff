@@ -99,9 +99,10 @@ class Layer:
     """One decode layer's weights and state on the card."""
 
     def __init__(self, cfg, ck, L, ref_blk, expert_fmt=ttnn.bfloat8_b, dense_fmt=ttnn.bfloat8_b, n_experts=None,
-                 load_experts=True, l1_weights=(), tokens=1):
+                 load_experts=True, l1_weights=(), tokens=1, prefetch=None):
         dev = cfg.dev
         self.cfg, self.L, self.dev, self.T = cfg, L, dev, tokens      # tokens per step (native path only)
+        self.pf, self.next = prefetch, self                           # a Prefetch shared by the card's layers; `next`: layer that runs after this one
         p = f"layers.{L}."
         g = lambda n: ck.get(p + n)
         self.ratio = ref_blk.attn.compress_ratio
@@ -129,6 +130,8 @@ class Layer:
             self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size)
             self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG)
             self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight")
+            if self.pf is not None:
+                self.enable_prefetch()
         else:
             self.wq_a = tile(g("attn.wq_a.weight").t(), dev, dense_fmt, DR)
             self.wq_b = tile(g("attn.wq_b.weight").t(), dev, dense_fmt, DR)
@@ -223,6 +226,7 @@ class Layer:
             self.gate_bias_t = tile(self.gate_bias[None].expand(32, -1), self.dev, ttnn.float32)
             self.pos_t = ttnn.from_torch(torch.full((1, 8), pos, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                          device=self.dev, memory_config=L1)
+            self.prime()
             return
         # [1, 1, 160, 512]: 128 ring slots + 32 zero rows, so the sink column (128) has a zero value row and the
         # cache is both K and V of the attention without any concat (S14)
@@ -328,11 +332,33 @@ class Layer:
         self.pos = pos
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 8), pos, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.pos_t)
 
+    def enable_prefetch(self):
+        """SRAM prefetch (S29): both HC ops start the next wq_b, the attention op starts wo_b, on the cores they leave idle. The
+        hosts' own small tensors go to L1 (2 MB per HC op, 1 MB rope table): in DRAM their reads would queue behind the copy."""
+        pf = self.pf
+        for o, a in ((self.hc["attn"], "fn"), (self.hc["ffn"], "fn"), (self.attn, "table")):
+            t = getattr(o, a); setattr(o, a, ttnn.to_memory_config(t, L1)); ttnn.deallocate(t)
+        self.pf_mb = pf.plan(self.wq_b, HcMix.BUSY, 2 * pf.HCW), pf.plan(self.wo_b, self.attn.BUSY, pf.ATT)
+
+    def carry(self, stage):
+        """Extra kernels for an op of this layer: pages of the next dense matrix for the op's idle cores."""
+        pf, n = self.pf, self.next
+        if pf is None or (stage == "ffn" and n.pf is None):
+            return ()
+        return [dict(ffn=lambda: pf.kernel(n.wq_b, HcMix.BUSY, 0, pf.HCW), attn=lambda: pf.kernel(self.wq_b, HcMix.BUSY, pf.HCW, 2 * pf.HCW),
+                     wo_b=lambda: pf.kernel(self.wo_b, self.attn.BUSY, 0, pf.ATT))[stage]()]
+
+    def prime(self):
+        """Before the first step: what the FFN half of the layer before would have prefetched for this one."""
+        if self.pf is not None:
+            H = tile(torch.zeros(32, D), self.dev)
+            self.hc["ffn"](H, [self.pf.kernel(self.wq_b, HcMix.BUSY, 0, self.pf.HCW)])
+
     def attention_native(self, x):
         qkv = self.wqkv(x)
         q = self.wq_b(self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm))
         kv = self.rms(ttnn.slice(qkv, (0, QR), (32, QR + HD)), self.kv_norm)
-        return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t)))
+        return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t, self.carry("wo_b"))))
 
     def attention(self, x):
         if self.native:
@@ -472,7 +498,7 @@ class Layer:
         if pre.dtype != ttnn.bfloat16:
             pre = ttnn.typecast(pre, ttnn.bfloat16)
         for s, norm, sub in (("attn", self.attn_norm, self.attention), ("ffn", self.ffn_norm, self.moe)):
-            coef = self.hc[s](H)
+            coef = self.hc[s](H, self.carry(s))
             X = sub(self.rms(self.hcw.pre(H, pre), norm))
             H, pre = self.hcw.post(X, H, coef), coef
         return H, pre
