@@ -1,0 +1,49 @@
+{
+ "all in DRAM": {
+  "us": 878.8895000028181,
+  "MB": 0
+ },
+ "wq_a+wkv": {
+  "us": 875.2583999921626,
+  "MB": 9.17504,
+  "pcc": 0.9999634623527527
+ },
+ "wq_b": {
+  "us": 846.8012333347967,
+  "MB": 41.94304,
+  "pcc": 0.9999634623527527
+ },
+ "wo_a": {
+  "us": 854.914766659931,
+  "MB": 33.554432,
+  "pcc": 0.9999634623527527
+ },
+ "wo_b": {
+  "us": 852.4178999929669,
+  "MB": 41.94304,
+  "pcc": 0.9999634623527527
+ },
+ "shared w1+w3": {
+  "us": 859.2519000103493,
+  "MB": 23.59296,
+  "pcc": 0.9999634623527527
+ },
+ "shared w2": {
+  "us": 868.63753332788,
+  "MB": 11.79648,
+  "pcc": 0.9999634623527527
+ },
+ "wq_b + wo_a": {
+  "MB": 75.497472,
+  "error": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:2841: tt::exception\ninfo:\nStatically allocated circular buffers in program 50 clash with L1 buffers on core range [0-0 - 10-9]. L1 buffer allocated at 665472 and static circular buffer region ends at 697536\nbacktrace:\n --- /home/bmk/tt-env/lib/py"
+ },
+ "wq_b + shared w1+w3": {
+  "us": 829.7508999930869,
+  "MB": 65.536,
+  "pcc": 0.9999634623527527
+ },
+ "wo_a + wo_b": {
+  "MB": 75.497472,
+  "error": "TT_THROW @ /project/tt_metal/impl/program/program.cpp:2841: tt::exception\ninfo:\nStatically allocated circular buffers in program 50 clash with L1 buffers on core range [0-0 - 10-9]. L1 buffer allocated at 481088 and static circular buffer region ends at 697536\nbacktrace:\n --- /home/bmk/tt-env/lib/py"
+ }
+}

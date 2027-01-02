@@ -185,14 +185,25 @@ class Layer:
             s13, c13, _ = fp8_common_scale(self._ck, [sh + "w1.weight", sh + "w3.weight"])
             s2, c2, _ = fp8_common_scale(self._ck, sh + "w2.weight")
             self.sh13, self.sh2 = upload_pages(dev, pack_fp8(s13)), upload_pages(dev, pack_fp8(s2))
-            self.route_op = Route(dev, self.T, K, E, 1.5)
-            self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13)
-            self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1)
+            self.scales = c13, c2
+            self.make_moe_ops()
             return
         name = lambda e, w: f"ffn.experts.{e}.{w}.weight" if e < n else f"ffn.shared_experts.{w}.weight"
         tot = n + self.shared_in_sparse
         self.W13 = _upload_experts(dev, lambda e: torch.cat([g(name(e, "w1")), g(name(e, "w3"))], 0).t(), tot, expert_fmt)
         self.W2 = _upload_experts(dev, lambda e: g(name(e, "w2")).t(), tot, expert_fmt)
+
+    def make_moe_ops(self):
+        dev, (c13, c2) = self.dev, self.scales
+        self.route_op = Route(dev, self.T, K, E, 1.5)
+        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13)
+        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1)
+
+    def share_experts(self, other):
+        """Use another Layer object's experts on the card (same layer, other number of tokens per step)."""
+        for n in ("W13", "W2", "sh13", "sh2", "scales"):
+            setattr(self, n, getattr(other, n))
+        self.make_moe_ops()
 
     def _after_experts(self, g, dense_fmt):
         dev = self.dev

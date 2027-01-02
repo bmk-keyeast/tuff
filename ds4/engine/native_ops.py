@@ -185,8 +185,8 @@ def pack_fp8(w):
     return f.reshape(nt * kt // 4, 4096).contiguous().view(torch.int32)
 
 
-def upload_pages(dev, pages):
-    return ttnn.from_torch(pages, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+def upload_pages(dev, pages, mem=ttnn.DRAM_MEMORY_CONFIG):
+    return ttnn.from_torch(pages, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mem)
 
 
 def fp8_common_scale(ck, names):

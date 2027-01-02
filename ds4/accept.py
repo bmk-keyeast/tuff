@@ -154,55 +154,67 @@ def wait_for(ck, name):
         time.sleep(10)
 
 
+SHARED = ("compress_kv", "index_k", "topk_idxs", "candidates")
+
+
 def run_main(M, args, ck, seqs, eng):
-    """Main model over all sequences, layer by layer. Returns per sequence: main argmax, logprob of it, main_hidden."""
+    """Main model over all sequences as one batch, layer by layer, the next layer being read while one runs (shorter texts are
+    padded at the end: everything is causal). Returns per sequence: main argmax, nll of the text, main_hidden."""
     fin = os.path.join(TMP, "main.pt")
     if os.path.exists(fin):
         return torch.load(fin)
-    st_path, L0, st = os.path.join(TMP, "state.pt"), 0, None
+    keys = list(seqs); n = max(len(v) for v in seqs.values())
+    pad = lambda v: torch.cat([v, v[-1:].expand(n - len(v), *v.shape[1:])])
+    st_path, st = os.path.join(TMP, "state_b.pt"), None
     if os.path.exists(st_path):
-        st = torch.load(st_path, weights_only=False); L0 = st["next"]
-        print("resuming at layer", L0, flush=True)
+        st = torch.load(st_path, weights_only=False)
+        print("resuming at layer", st["next"], flush=True)
     else:
-        emb = ck.raw("embed.weight")
-        st = {"h": {}, "pre": {}, "shared": {k: {} for k in seqs}, "mh": {k: [] for k in seqs}}
-        for k, ids in seqs.items():
-            h = emb[ids].float()[None, :, None].repeat(1, 1, args.hc_mult, 1)
-            st["h"][k], st["pre"][k] = h, M.make_identity_pre_mix(h, args.hc_mult)
+        h = ck.raw("embed.weight")[torch.stack([pad(seqs[k]) for k in keys])].float()[:, :, None].repeat(1, 1, args.hc_mult, 1)
+        st = {"h": h, "pre": M.make_identity_pre_mix(h, args.hc_mult), "shared": {}, "mh": [], "next": 0}
     sh = M.shared_attn
-    for L in range(L0, args.n_layers):
-        wait_for(ck, f"layers.{L}.attn.wq_a.weight")
-        t = time.time(); blk = R.load_block(M, args, ck, L); tl = time.time() - t
-        for k in seqs:
-            for a in ("compress_kv", "index_k", "topk_idxs", "candidates"):
-                setattr(sh, a, st["shared"][k].get(a))
-            h = st["h"][k]
+
+    def load(L):
+        wait_for(ck, f"layers.{L}.attn.wq_a.weight"); wait_for(ck, f"layers.{L}.ffn.experts.383.w3.weight")
+        t = time.time(); b = R.load_block(M, args, Checkpoint(), L)
+        return b, time.time() - t
+    with ThreadPoolExecutor(1) as ex:
+        L0 = st["next"]; nxt = ex.submit(load, L0)
+        for L in range(L0, args.n_layers):
+            blk, tl = nxt.result()
+            if L + 1 < args.n_layers:
+                nxt = ex.submit(load, L + 1)
+            t = time.time()
+            for a in SHARED:
+                setattr(sh, a, st["shared"].get(a))
+            h = st["h"]
             if L in eng:
-                h = engram_forward(ck, M, args, L, h, eng[L][k])
+                h = torch.cat([engram_forward(ck, M, args, L, h[i: i + 1], pad(eng[L][k])) for i, k in enumerate(keys)])
             if L in args.dspark_target_layer_ids:
-                st["mh"][k].append(h.mean(2)[0])
+                st["mh"].append(h.mean(2))
             with torch.inference_mode():
-                h, pre = blk(h, 0, st["pre"][k], None)
-            n = len(seqs[k])
-            st["h"][k], st["pre"][k] = h.clone(), pre.clone()
-            d = {a: getattr(sh, a) for a in ("compress_kv", "index_k", "topk_idxs", "candidates")}
-            for a in ("compress_kv", "index_k"):                      # the source layer's buffer is reused by the next text
-                if d[a] is not None:
-                    d[a] = d[a][:, :n].clone()
-            st["shared"][k] = {a: v for a, v in d.items() if v is not None}
-        st["next"] = L + 1
-        torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
-        del blk; ck._files.clear()
-        print(f"layer {L}: load {tl:.0f} s, total {time.time() - t:.0f} s", flush=True)
+                h, pre = blk(h, 0, st["pre"], None)
+                if L == L0 and not st.get("checked"):                 # the batch gives what a sequence alone gives
+                    for a in SHARED:
+                        v = st["shared"].get(a); setattr(sh, a, v[:1] if v is not None else None)
+                    h1, _ = blk(st["h"][:1] if L not in eng else engram_forward(ck, M, args, L, st["h"][:1], pad(eng[L][keys[0]])), 0, st["pre"][:1], None)
+                    e = ((h1 - h[:1]).norm() / h1.norm()).item(); st["checked"] = e
+                    print(f"batch vs single sequence at layer {L}: rel diff {e:.1e}", flush=True); assert e < 1e-3
+            st["h"], st["pre"] = h.clone(), pre.clone()
+            d = {a: getattr(sh, a) for a in SHARED}
+            st["shared"] = {a: (v.clone() if a in SHARED[2:] else v[:, :n].clone()) for a, v in d.items() if v is not None}
+            st["next"] = L + 1
+            torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
+            del blk
+            print(f"layer {L}: load {tl:.0f} s, forward {time.time() - t:.0f} s", flush=True)
     wait_for(ck, "head.weight")
     norm, head, out = ck.raw("norm.weight").float(), ck.raw("head.weight").float(), {}
-    for k in seqs:
-        x = (st["pre"][k][..., None] * st["h"][k]).sum(2)[0]
+    for i, k in enumerate(keys):
+        m = len(seqs[k])
+        x = (st["pre"][i, :m, :, None] * st["h"][i, :m]).sum(1)
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + args.norm_eps) * norm
         lg = x @ head.t()
-        out[k] = dict(argmax=lg.argmax(-1), nll=F.cross_entropy(lg[:-1], seqs[k][1:], reduction="none"), mh=torch.cat(st["mh"][k], -1))
-        out[k]["lg_top"] = lg.softmax(-1).amax(-1)
-        torch.save(lg.half(), os.path.join(TMP, "logits_" + k.split()[0] + k.split()[-1].strip("()") + ".pt"))
+        out[k] = dict(argmax=lg.argmax(-1), nll=F.cross_entropy(lg[:-1], seqs[k][1:], reduction="none"), mh=torch.cat([v[i, :m] for v in st["mh"]], -1))
     torch.save(out, fin)
     return out
 
@@ -314,7 +326,7 @@ def main():
     os.makedirs(TMP, exist_ok=True)
     torch.set_default_dtype(torch.float32); torch.set_num_threads(int(os.environ.get("DS4_THREADS", "20")))
     M = R.import_reference()
-    args = R.make_args(M, max_seq_len=2 * a.len)
+    args = R.make_args(M, max_seq_len=2 * a.len); args.max_batch_size = 4
     full = json.load(open(os.path.join(ROOT, "inference", "config.json")))
     eargs = type("E", (), dict(vars(args), engram_layer_ids=full["engram_layer_ids"], engram_num_embeddings=full["engram_num_embeddings"]))
     ck = Checkpoint(); _, seqs = sequences(a.len)
