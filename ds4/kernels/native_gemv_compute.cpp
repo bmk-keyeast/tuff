@@ -6,6 +6,7 @@
 //               an 8-bit one (bias 127): products come out times 2^112, and the finished tile is multiplied once by
 //               SCALE_BF16 = 2^-112 * (the matrix's common scale).
 // LoFi uses 5 significant bits of srcA; FP4 has 2 and e4m3 has 4, so the weights enter the product exactly.
+// HiFi3 (the default) adds the low bit of x that LoFi drops: +2 % time, a third of the error (S21).
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"

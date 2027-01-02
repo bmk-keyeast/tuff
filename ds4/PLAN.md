@@ -98,4 +98,26 @@ L1. README.md has the charts, the list of rejected alternatives, the red-team re
 | S18 MoE small ops | `bench/s18_moe_small.py` | gate direct GEMV 113 → 31 µs; silu fused into multiply 49 → 44 µs |
 | S19 multi-token | `bench/s19_multitoken.py` | dense GEMV flat for 1–32 rows; +85 µs per extra expert; MTP estimate 1.5–1.9× |
 | Validation | `engine/test_steps.py` | 12 steps across the ring wrap, PCC ≥ 0.9988; expert flips 3/12 = same rate as between the two CPU references |
-| FP4 storage | (host check) | 0 % of 16×16 faces exact in bfp4; MXFP4 unpack is Quasar-only: FP4 direct decode is a capacity lever only |
+| FP4 storage | (host check) | 0 % of 16×16 faces exact in bfp4; MXFP4 unpack is Quasar-only. ("Capacity lever only" was wrong: see S20–S21) |
+
+
+## S20–S28 results (2027-01-02, third round: the five ideas measured; native formats)
+
+Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
+
+| Stage | Script | Result |
+|---|---|---|
+| S20 FP4 decode | `bench/s20_fp4_decode.py` | bit-exact on one core; copy + LUT + pack 146 cycles/tile, with SFPLOADMACRO 61 (copy + pack alone 44) |
+| S21 FP4 experts | `bench/s21_fp4_gemv.py`, `s21b` profile | 6 experts: W13 344 → 217 µs, W2 177 → 141 µs (HiFi3); error 1.08 / 0.87 % → 0.17 % |
+| S22 FP8 dense | `bench/s22_dense_fp8.py` | wq_b 115 → 94, wo_b 111 → 105, wo_a 85, wq_a + wkv in one op 38 µs; bfp8 with a fp32 DEST: same time, a third of the error |
+| S23 routing | `bench/s23_route.py` | 14.7 µs for 1 token, 54 µs for 6 (shared experts merged), 0 wrong |
+| S24 HC | `bench/s24_hc.py` | coefficients 26 µs (1 token) – 72 µs (8), pre 9, post 10; coefficient error = bf16 rounding |
+| S25 attention | `bench/s25_attention.py` | 34 µs (1 token) – 47 µs (8), error 1e-3; one trace over 40 positions |
+| S26 multi-token | `bench/s26_multitoken.py` | 884 / 1158 / 1379 / 1558 / 1828 / 2009 µs for 1–6 tokens |
+| S27 SRAM | `bench/s27_sram.py` | 0.4–0.9 µs saved per MB; 75 MB does not fit: dropped |
+| S28 ties | `bench/s28_ties.py` | gap between 6th and 7th expert < 0.001 in 3 of 12 steps |
+| Draft acceptance | `accept.py` | the checkpoint's draft head is DSpark (3 small layers, 5 tokens per pass), not one layer per draft |
+
+Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent
+section; the softmax inside the comb coefficients needs its `+eps` (1e-6 entries grow to 1e-2); never edit a kernel source while
+another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`).

@@ -71,7 +71,7 @@ class NativeGemv:
       zero_skipped: skipped slots get zero output (else their output is undefined)"""
 
     def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, grouped=False, heads=0, tokens=1, zero_skipped=False,
-                 fp32=True, fidelity=ttnn.MathFidelity.LoFi, defines=(), inflight=4):
+                 fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4):
         defines = [(d, "1") for d in defines]
         if n8:
             e = 127 - 112 + round(math.log2(scale))                 # bf16 bits of scale * 2^-112 (native_gemv_compute.cpp)

@@ -1,0 +1,74 @@
+{
+ "120": {
+  "gap_card": 0.01802539825439453,
+  "sixth": 81,
+  "seventh": 371,
+  "match": true
+ },
+ "121": {
+  "gap_card": 0.00067138671875,
+  "sixth": 329,
+  "seventh": 38,
+  "match": false
+ },
+ "122": {
+  "gap_card": 0.0022563934326171875,
+  "sixth": 116,
+  "seventh": 31,
+  "match": true
+ },
+ "123": {
+  "gap_card": 0.001682281494140625,
+  "sixth": 208,
+  "seventh": 28,
+  "match": true
+ },
+ "124": {
+  "gap_card": 0.010158538818359375,
+  "sixth": 187,
+  "seventh": 164,
+  "match": true
+ },
+ "125": {
+  "gap_card": 0.02923870086669922,
+  "sixth": 116,
+  "seventh": 156,
+  "match": true
+ },
+ "126": {
+  "gap_card": 0.036927223205566406,
+  "sixth": 31,
+  "seventh": 104,
+  "match": true
+ },
+ "127": {
+  "gap_card": 0.002399444580078125,
+  "sixth": 31,
+  "seventh": 180,
+  "match": true
+ },
+ "128": {
+  "gap_card": 0.005329132080078125,
+  "sixth": 2,
+  "seventh": 220,
+  "match": true
+ },
+ "129": {
+  "gap_card": 0.019908905029296875,
+  "sixth": 31,
+  "seventh": 11,
+  "match": true
+ },
+ "130": {
+  "gap_card": 0.0005064010620117188,
+  "sixth": 197,
+  "seventh": 149,
+  "match": true
+ },
+ "131": {
+  "gap_card": 0.0003299713134765625,
+  "sixth": 280,
+  "seventh": 44,
+  "match": true
+ }
+}

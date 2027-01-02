@@ -33,7 +33,7 @@ for name, pcn, bw in (("attn.wq_a", 2, 16), ("attn.wq_b", 16, 2), ("attn.wkv", 2
         w = ttnn.from_torch(W.contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         f = lambda: ttnn.matmul(X, w, program_config=pc, memory_config=L1, compute_kernel_config=kc, dtype=ttnn.bfloat16)
         report(nm, f, 1.0); ttnn.deallocate(w)
-    report("fp8 fused LoFi", lambda: d8(X), 1.0)
+    report("fp8 fused", lambda: d8(X), 1.0)
     print(f"{name:10s} FP8 with one scale per matrix: SNR {d8.snr:.0f} dB", flush=True)
     ttnn.deallocate(d8.w)
     res[name] = r

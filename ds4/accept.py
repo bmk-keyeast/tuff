@@ -158,7 +158,7 @@ SHARED = ("compress_kv", "index_k", "topk_idxs", "candidates")
 
 
 def run_main(M, args, ck, seqs, eng):
-    """Main model over all sequences as one batch, layer by layer, the next layer being read while one runs (shorter texts are
+    """Main model over all sequences as one batch, layer by layer, one layer in memory at a time (shorter texts are
     padded at the end: everything is causal). Returns per sequence: main argmax, nll of the text, main_hidden."""
     fin = os.path.join(TMP, "main.pt")
     if os.path.exists(fin):
@@ -178,35 +178,32 @@ def run_main(M, args, ck, seqs, eng):
         wait_for(ck, f"layers.{L}.attn.wq_a.weight"); wait_for(ck, f"layers.{L}.ffn.experts.383.w3.weight")
         t = time.time(); b = R.load_block(M, args, Checkpoint(), L)
         return b, time.time() - t
-    with ThreadPoolExecutor(1) as ex:
-        L0 = st["next"]; nxt = ex.submit(load, L0)
-        for L in range(L0, args.n_layers):
-            blk, tl = nxt.result()
-            if L + 1 < args.n_layers:
-                nxt = ex.submit(load, L + 1)
-            t = time.time()
-            for a in SHARED:
-                setattr(sh, a, st["shared"].get(a))
-            h = st["h"]
-            if L in eng:
-                h = torch.cat([engram_forward(ck, M, args, L, h[i: i + 1], pad(eng[L][k])) for i, k in enumerate(keys)])
-            if L in args.dspark_target_layer_ids:
-                st["mh"].append(h.mean(2))
-            with torch.inference_mode():
-                h, pre = blk(h, 0, st["pre"], None)
-                if L == L0 and not st.get("checked"):                 # the batch gives what a sequence alone gives
-                    for a in SHARED:
-                        v = st["shared"].get(a); setattr(sh, a, v[:1] if v is not None else None)
-                    h1, _ = blk(st["h"][:1] if L not in eng else engram_forward(ck, M, args, L, st["h"][:1], pad(eng[L][keys[0]])), 0, st["pre"][:1], None)
-                    e = ((h1 - h[:1]).norm() / h1.norm()).item(); st["checked"] = e
-                    print(f"batch vs single sequence at layer {L}: rel diff {e:.1e}", flush=True); assert e < 1e-3
-            st["h"], st["pre"] = h.clone(), pre.clone()
-            d = {a: getattr(sh, a) for a in SHARED}
-            st["shared"] = {a: (v.clone() if a in SHARED[2:] else v[:, :n].clone()) for a, v in d.items() if v is not None}
-            st["next"] = L + 1
-            torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
-            del blk
-            print(f"layer {L}: load {tl:.0f} s, forward {time.time() - t:.0f} s", flush=True)
+    L0 = st["next"]
+    for L in range(L0, args.n_layers):
+        blk, tl = load(L)
+        t = time.time()
+        for a in SHARED:
+            setattr(sh, a, st["shared"].get(a))
+        h = st["h"]
+        if L in eng:
+            h = torch.cat([engram_forward(ck, M, args, L, h[i: i + 1], pad(eng[L][k])) for i, k in enumerate(keys)])
+        if L in args.dspark_target_layer_ids:
+            st["mh"].append(h.mean(2))
+        with torch.inference_mode():
+            h, pre = blk(h, 0, st["pre"], None)
+            if L == L0 and not st.get("checked"):                 # the batch gives what a sequence alone gives
+                for a in SHARED:
+                    v = st["shared"].get(a); setattr(sh, a, v[:1] if v is not None else None)
+                h1, _ = blk(st["h"][:1] if L not in eng else engram_forward(ck, M, args, L, st["h"][:1], pad(eng[L][keys[0]])), 0, st["pre"][:1], None)
+                e = ((h1 - h[:1]).norm() / h1.norm()).item(); st["checked"] = e
+                print(f"batch vs single sequence at layer {L}: rel diff {e:.1e}", flush=True); assert e < 1e-3
+        st["h"], st["pre"] = h.clone(), pre.clone()
+        d = {a: getattr(sh, a) for a in SHARED}
+        st["shared"] = {a: (v.clone() if a in SHARED[2:] else v[:, :n].clone()) for a, v in d.items() if v is not None}
+        st["next"] = L + 1
+        torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
+        del blk
+        print(f"layer {L}: load {tl:.0f} s, forward {time.time() - t:.0f} s", flush=True)
     wait_for(ck, "head.weight")
     norm, head, out = ck.raw("norm.weight").float(), ck.raw("head.weight").float(), {}
     for i, k in enumerate(keys):

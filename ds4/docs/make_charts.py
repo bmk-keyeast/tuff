@@ -31,65 +31,58 @@ def finish(ax, path, title, note=None):
 
 
 # 1. layer-0 decode time per optimization round --------------------------------------------------------------------
-l1 = load("s8_layer0_bfp8_l1.json")["LAYER"] if os.path.exists(os.path.join(RES, "s8_layer0_bfp8_l1.json")) else None
-steps = [("first draft (S8)", 3809), ("HC K-split, sharded norm, wo_a sparse (S9)", 2008),
-         ("exact fp32 top-6, shared expert as 7th, config sweeps (S10-13)", 1811),
-         ("paged KV ring, mask softmax, HC matmul config (S14)", 1746),
-         ("rope as one matmul, HC mix op cuts (S16-17)", 1687),
-         ("direct gate GEMV, fused silu (S18)", load("s8_layer0_bfp8.json")["LAYER"])]
-if l1:
-    steps.append(("+ wq_b resident in L1 SRAM (S15, few layers per card)", l1))
-fig, ax = plt.subplots(figsize=(8, 3.6))
+old, now = load("s8_layer0_bfp8.json"), load("s8_layer0_fp4.json")
+steps = [("first draft (S8)", 3809, GRAY), ("ttnn ops, tuned (S9-S19), bfp8 weights", old["LAYER"], GRAY),
+         ("experts in their own FP4, decoded in the multiply (S21)", 1440, BLUE),
+         ("dense weights in their own FP8, shared expert in the same op (S22)", 1322, BLUE),
+         ("fused routing, hyper-connection and attention ops (S23-S25)", now["LAYER"], BLUE)]
+fig, ax = plt.subplots(figsize=(8, 2.9))
 ys = list(range(len(steps)))[::-1]
-for y, (lab, v) in zip(ys, steps):
-    c = AQUA if "L1" in lab else BLUE
+for y, (lab, v, c) in zip(ys, steps):
     ax.barh(y, v, height=0.6, color=c)
     ax.text(v + 30, y, f"{v:,.0f} us", va="center", fontsize=9, color=TEXT)
 ax.set_yticks(ys); ax.set_yticklabels([s[0] for s in steps], fontsize=8.5)
-ax.axvline(918, color=ORANGE, linewidth=2)
-ax.text(918 + 20, -0.75, "weight-streaming floor ~918 us (estimate: 402 MB / 438 GB/s)", fontsize=8, color=TEXT2)
-ax.set_xlabel("one decode layer (layer 0, real weights, bfp8 experts), trace replay on the card, us")
+ax.axvline(640, color=ORANGE, linewidth=2)
+ax.text(660, -0.8, "weight-streaming floor now ~640 us (estimate: 281 MB at 440 GB/s)", fontsize=8, color=TEXT2)
+ax.set_xlabel("one decode layer (layer 0, real weights), trace replay on the card, us")
 ax.set_xlim(0, 4300); ax.set_ylim(-1.1, len(steps) - 0.5)
-finish(ax, "layer_time.png", "Layer-0 decode: 3.81 ms -> %.2f ms" % (steps[-2][1] / 1000))
+finish(ax, "layer_time.png", "Layer-0 decode: 3.81 ms -> %.2f ms, now with the checkpoint's own weights" % (now["LAYER"] / 1000))
 
-# 2. per-stage: first draft vs now --------------------------------------------------------------------------------------
-now = load("s8_layer0_bfp8.json")
-first = {"hc_mix": 818.6, "hc_pre+norm": 108.3, "attention": 919.5, "hc_post": 44.6, "moe(routed+shared)": 1040.2}
-names = ["hc_mix", "hc_pre+norm", "attention", "hc_post", "moe(routed+shared)"]
+# 2. per-stage: previous round vs now -----------------------------------------------------------------------------------
+names = [("hc_mix", 2), ("hc_pre+norm", 2), ("hc_post", 2), ("attention", 1), ("moe(routed+shared)", 1)]
+lab = ["HC coefficients (x2)", "HC pre + norm (x2)", "HC post (x2)", "attention", "MoE, 6 routed + shared"]
 fig, ax = plt.subplots(figsize=(8, 3.2))
-for i, n in enumerate(names):
+for i, (n, k) in enumerate(names):
     y = len(names) - 1 - i
-    ax.barh(y + 0.18, first[n], height=0.34, color=GRAY, label="first draft" if i == 0 else None)
-    ax.barh(y - 0.18, now[n], height=0.34, color=BLUE, label="now" if i == 0 else None)
-    ax.text(first[n] + 15, y + 0.18, f"{first[n]:.0f}", va="center", fontsize=8, color=TEXT2)
-    ax.text(now[n] + 15, y - 0.18, f"{now[n]:.0f}", va="center", fontsize=8, color=TEXT)
-ax.set_yticks(range(len(names))); ax.set_yticklabels(names[::-1])
-ax.set_xlabel("us per call (HC stages run twice per layer)")
-ax.set_xlim(0, 1200); ax.legend(frameon=False, loc="center right", bbox_to_anchor=(1.0, 0.3))
-finish(ax, "stages.png", "Where the layer's time goes (per stage, traced alone)")
+    for off, d, c, nm in ((0.18, old, GRAY, "tuned ttnn ops, bfp8"), (-0.18, now, BLUE, "native formats, fused ops")):
+        ax.barh(y + off, k * d[n], height=0.34, color=c, label=nm if i == 0 else None)
+        ax.text(k * d[n] + 10, y + off, f"{k * d[n]:.0f}", va="center", fontsize=8, color=TEXT)
+ax.set_yticks(range(len(names))); ax.set_yticklabels(lab[::-1])
+ax.set_xlabel("us per layer (each stage traced alone)"); ax.set_xlim(0, 860)
+ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1.0, 0.42), fontsize=8.5)
+finish(ax, "stages.png", "Where the layer's time goes")
 
-# 3. GEMV bandwidth by weight placement ----------------------------------------------------------------------------------
-# DRAM / L1 interleaved: s15_l1_weights.json; L1 width-sharded: S15 sharded run (logged in PLAN.md)
-l1w = load("s15_l1_weights.json")
-rows = [("wq_b 1280x32768 (42.5 MiB)", 1280 * 32768, l1w["wq_b 1280x32768"]["DRAM"], l1w["wq_b 1280x32768"]["L1"], 29.4),
-        ("sh13 5120x4608 (23.9 MiB)", 5120 * 4608, l1w["sh13 5120x4608"]["DRAM"], l1w["sh13 5120x4608"]["L1"], 37.0),
-        ("wq_a 5120x1280 (6.6 MiB)", 5120 * 1280, l1w["wq_a 5120x1280"]["DRAM"], l1w["wq_a 5120x1280"]["L1"], None)]
-fig, ax = plt.subplots(figsize=(8, 3.2))
-for i, (lab, n, d, l, s) in enumerate(rows):
-    y = len(rows) - 1 - i
-    for off, us, c, name in ((0.25, d, GRAY, "DRAM"), (0, l, ORANGE, "L1 interleaved"), (-0.25, s, AQUA, "L1 width-sharded")):
-        if us is None:
-            continue
-        gbs = n * 1.0625 / us / 1e3
-        ax.barh(y + off, gbs, height=0.23, color=c, label=name if i == 0 else None)
-        ax.text(gbs + 15, y + off, f"{gbs:.0f} GB/s ({us:.0f} us)", va="center", fontsize=8, color=TEXT)
-ax.axvline(512, color=TEXT2, linewidth=1, linestyle="--")
-ax.text(520, -0.55, "GDDR6 peak 512 GB/s", fontsize=8, color=TEXT2)
-ax.set_yticks(range(len(rows))); ax.set_yticklabels([r[0] for r in rows][::-1])
-ax.set_xlabel("effective weight bandwidth of a batch-1 GEMV, bfp8 (weight bytes / time)")
-ax.set_xlim(0, 1900); ax.set_ylim(-0.75, len(rows) - 0.55); ax.legend(frameon=False, loc="lower right")
-finish(ax, "gemv_placement.png", "Weights in on-chip SRAM: up to 4x faster GEMVs (usable L1: 139 MiB per card)",
-       "Small GEMVs (wq_a, wkv, gate) are compute-bound on the 32-row tile: placement does not help them.")
+# 3. native formats against bfp8: time and error ------------------------------------------------------------------------
+e, d = load("s21_fp4_gemv.json"), load("s22_dense_fp8.json")
+rows = [("6 experts W1+W3 (FP4)", e["W13_bfp8"], e["W13_fp4_HiFi3"]), ("6 experts W2 (FP4)", e["W2_bfp8"], e["W2_fp4_HiFi3"]),
+        ("wq_b (FP8)", d["attn.wq_b"]["bfp8 LoFi (now)"], d["attn.wq_b"]["fp8 fused"]),
+        ("wo_b (FP8)", d["attn.wo_b"]["bfp8 LoFi (now)"], d["attn.wo_b"]["fp8 fused"])]
+for r in rows:
+    for q in r[1:]:
+        q["pct"] = 100 * q["rel"]
+fig, axs = plt.subplots(1, 2, figsize=(9, 2.9), sharey=True)
+for ax, key, f, xl in ((axs[0], "us", lambda v: f"{v:.0f} us", "time, us"), (axs[1], "pct", lambda v: f"{v:.2f} %", "relative error of the product, %")):
+    m = max(r[1][key] for r in rows)
+    for i, r in enumerate(rows):
+        y = len(rows) - 1 - i
+        for off, v, c, nm in ((0.18, r[1][key], GRAY, "bfp8 copy, ttnn matmul"), (-0.18, r[2][key], BLUE, "checkpoint's own format, fused op")):
+            ax.barh(y + off, v, height=0.34, color=c, label=nm if i == 0 else None)
+            ax.text(v + m * 0.02, y + off, f(v), va="center", fontsize=8, color=TEXT)
+    ax.set_xlim(0, m * 1.25); ax.set_xlabel(xl); ax.grid(axis="x", color=GRID, linewidth=0.8); ax.set_axisbelow(True)
+axs[0].set_yticks(range(len(rows))); axs[0].set_yticklabels([r[0] for r in rows][::-1])
+fig.suptitle("The original weights, unrounded: faster and more exact than a bfp8 copy", x=0.01, ha="left", fontsize=11, fontweight="bold", y=1.0)
+fig.legend(*axs[0].get_legend_handles_labels(), frameon=False, loc="lower left", ncol=2, fontsize=8.5, bbox_to_anchor=(0.0, -0.17))
+fig.savefig(os.path.join(HERE, "native_formats.png")); plt.close(fig)
 
 # 4. alternatives measured: adopted vs rejected -------------------------------------------------------------------------
 alts = [  # (what, current-or-baseline us, alternative us, adopted?)
@@ -117,24 +110,27 @@ ax.set_xscale("log"); ax.set_xlim(6, 2500)
 ax.set_yticks(range(len(alts))); ax.set_yticklabels([a[0] for a in alts][::-1], fontsize=8.5)
 ax.set_xlabel("us on the card (log scale)")
 ax.legend(frameon=False, loc="lower right", fontsize=8)
-finish(ax, "alternatives.png", "Every candidate measured on this card, then adopted or rejected",
+finish(ax, "alternatives.png", "ttnn alternatives measured on this card (first rounds)",
        "Rejected for accuracy even when faster: bf16 gate op (wrong experts), fewer Sinkhorn iterations (not converged).")
 
-# 5. multi-token verify (MTP) projection ----------------------------------------------------------------------------------
-m = load("s19_mtp_model.json")
-fig, ax = plt.subplots(figsize=(7, 3.4))
-base = m["1"]["layer_us"]
-for a, c in ((0.7, GRAY), (0.8, BLUE), (0.9, AQUA)):
-    ks = [1, 2, 3, 4]
-    sp = [base / (m[str(k)]["layer_us"] / sum(a ** i for i in range(k))) for k in ks]
-    ax.plot(ks, sp, color=c, linewidth=2, marker="o", markersize=8)
-    ax.text(4.08, sp[-1], f"acceptance {a}: {sp[-1]:.2f}x", va="center", fontsize=8, color=TEXT)
-ax.set_xticks([1, 2, 3, 4]); ax.set_xlim(0.8, 5.0)
-ax.set_xlabel("tokens verified per step (1 = plain decode)"); ax.set_ylabel("tokens/s vs plain decode")
+# 5. several tokens per step: measured cost, and what the draft head's measured acceptance makes of it -----------------------
+m = load("s26_multitoken.json"); ks = [1, 2, 3, 4, 5, 6]; cost = [m[f"T{k}"]["us"] for k in ks]
+acc = load("accept_dspark.json") if os.path.exists(os.path.join(RES, "accept_dspark.json")) else None
+fig, axs = plt.subplots(1, 2 if acc else 1, figsize=(9 if acc else 5, 3.1)); ax = axs[0] if acc else axs
+ax.bar(ks, cost, width=0.6, color=BLUE)
+for k, v in zip(ks, cost):
+    ax.text(k, v + 30, f"{v:,.0f}", ha="center", fontsize=8, color=TEXT)
+ax.set_xlabel("tokens in the step"); ax.set_ylabel("us per layer"); ax.set_ylim(0, 2300); ax.set_xticks(ks)
+ax.set_title("One step over several tokens (measured)", loc="left", fontsize=10, fontweight="bold")
 ax.grid(axis="y", color=GRID); ax.set_axisbelow(True)
-ax.set_title("MTP verify: estimate from measured costs", loc="left", fontsize=11, fontweight="bold")
-fig.text(0.01, -0.03, "Measured: dense GEMVs cost the same for 1-32 rows; each extra expert +85 us; real expert overlap "
-         "of consecutive tokens.\nAssumed: acceptance rate; MTP draft cost (~1 layer per draft) not included.",
-         fontsize=8, color=TEXT2, ha="left", va="top")
-fig.savefig(os.path.join(HERE, "mtp_projection.png")); plt.close(fig)
+if acc:
+    ax = axs[1]; rows = [(k, v) for k, v in acc.items() if k != "all"]
+    names = [k for k, _ in rows]; hues = dict(zip(names, (BLUE, ORANGE, AQUA, TEXT2)))
+    for k, v in rows:
+        t = [c / n for c, n in zip(cost, v["tokens_per_step"])]
+        ax.plot(ks, t, color=hues[k], linewidth=2, marker="o", markersize=6, label=k)
+    ax.set_xlabel("tokens in the step (1 + drafts verified)"); ax.set_ylabel("us per layer and emitted token"); ax.set_xticks(ks); ax.set_ylim(0, 1000)
+    ax.set_title("with the draft head's measured acceptance", loc="left", fontsize=10, fontweight="bold")
+    ax.grid(axis="y", color=GRID); ax.set_axisbelow(True); ax.legend(frameon=False, fontsize=8, loc="lower left")
+fig.tight_layout(); fig.savefig(os.path.join(HERE, "multitoken.png")); plt.close(fig)
 print("charts written to", HERE)
