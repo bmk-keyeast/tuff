@@ -116,6 +116,7 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S26 multi-token | `bench/s26_multitoken.py` | 884 / 1158 / 1379 / 1558 / 1828 / 2009 µs for 1–6 tokens |
 | S27 SRAM | `bench/s27_sram.py` | 0.4–0.9 µs saved per MB; 75 MB does not fit: dropped |
 | S28 ties | `bench/s28_ties.py` | gap between 6th and 7th expert < 0.001 in 3 of 12 steps |
+| S29 SRAM prefetch | `bench/s29_prefetch.py` | wq_b 32 + 32 pages per idle core during the two HC ops, wo_b 32 during attention: layer 881 → 860 µs, bit-identical; 3 µs to launch each prefetch; host ops' small DRAM tensors must move to L1 first |
 | Draft acceptance | `accept.py` | the checkpoint's draft head is DSpark (3 small layers, 5 tokens per pass), not one layer per draft |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent

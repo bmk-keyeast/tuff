@@ -8,6 +8,8 @@
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0), w_addr = get_arg_val<uint32_t>(1), idx_addr = get_arg_val<uint32_t>(2), w8_addr = get_arg_val<uint32_t>(10);
     const uint32_t NDEST = get_arg_val<uint32_t>(11), x_base = get_arg_val<uint32_t>(12), core = get_arg_val<uint32_t>(13), ncores = get_arg_val<uint32_t>(14);
+    // FP8 pages [pre_first, pre_first + pre_n) are already in this core's L1 at pre_addr (Prefetch)
+    const uint32_t pre_addr = get_arg_val<uint32_t>(15), pre_first = get_arg_val<uint32_t>(16), pre_n = get_arg_val<uint32_t>(17);
     uint32_t u0 = get_arg_val<uint32_t>(3), nu = get_arg_val<uint32_t>(4), me = get_arg_val<uint32_t>(5);   // me: sender number or >= NS
     const uint32_t x0 = get_arg_val<uint32_t>(6), y0 = get_arg_val<uint32_t>(7), x1 = get_arg_val<uint32_t>(8), y1 = get_arg_val<uint32_t>(9);
     constexpr uint32_t KT = get_compile_time_arg_val(0), NT = get_compile_time_arg_val(1), XT = get_compile_time_arg_val(2);
@@ -83,7 +85,9 @@ void kernel_main() {
             for (uint32_t i = 0; i < n; ++i, wp += PB) {
                 if (wp >= we) wp -= ws;
 #ifndef NO_DRAM
-                const uint64_t a = sw.get_noc_addr(base + rot);
+                uint64_t a;
+                if (TP == 4 && base + rot - pre_first < pre_n) a = get_noc_addr(pre_addr + (base + rot - pre_first) * PB);
+                else a = sw.get_noc_addr(base + rot);
                 noc_async_read(a, wp, PB);
                 if constexpr (TP == 8) {
                     if (hp >= get_local_cb_interface(cb_hdr).fifo_limit) hp -= get_local_cb_interface(cb_hdr).fifo_size;

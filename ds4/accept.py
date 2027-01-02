@@ -172,7 +172,8 @@ def verify(f):
             h.update(b)
     if h.hexdigest() != want:
         raise SystemExit(f"{f}: sha256 differs from the hub's, download it again")
-    CHECKED.add(f); print(f"{os.path.basename(f)}: sha256 ok, {time.time() - t:.0f} s", flush=True)
+    CHECKED.add(f)
+    print(f"{os.path.basename(f)}: sha256 ok, {time.time() - t:.0f} s", flush=True)
 
 
 def drop_cache(f):
@@ -200,7 +201,16 @@ def run_main(M, args, ck, seqs, eng):
         st = {"h": h, "pre": M.make_identity_pre_mix(h, args.hc_mult), "shared": {}, "mh": [], "next": 0}
     sh = M.shared_attn
 
+    def warm(L):
+        """Read (and check) the next layer's shard while this layer computes: page cache only, no process memory."""
+        f = os.path.join(ROOT, ck.map[f"layers.{L}.attn.wq_a.weight"])
+        if os.path.exists(f):
+            verify(f)
+    bg = ThreadPoolExecutor(1); nxt = None
+
     def load(L):
+        if nxt is not None:
+            nxt.result()                                          # raises if the shard is damaged
         wait_for(ck, f"layers.{L}.attn.wq_a.weight"); wait_for(ck, f"layers.{L}.ffn.experts.383.w3.weight")
         t = time.time(); b = R.load_block(M, args, Checkpoint(), L)
         return b, time.time() - t
@@ -208,6 +218,8 @@ def run_main(M, args, ck, seqs, eng):
     for L in range(L0, args.n_layers):
         blk, tl = load(L)
         t = time.time()
+        rec = []; blk.ffn.gate.register_forward_hook(lambda _m, _i, o: rec.append(o[1]))
+        nxt = bg.submit(warm, L + 1) if L + 1 < args.n_layers else None
         for a in SHARED:
             setattr(sh, a, st["shared"].get(a))
         h = st["h"]
@@ -227,6 +239,8 @@ def run_main(M, args, ck, seqs, eng):
         d = {a: getattr(sh, a) for a in SHARED}
         st["shared"] = {a: (v.clone() if a in SHARED[2:] else v[:, :n].clone()) for a, v in d.items() if v is not None}
         st["next"] = L + 1
+        os.makedirs(os.path.join(TMP, "routes"), exist_ok=True)         # which experts every token used: [texts, n, 6]
+        torch.save(rec[0].view(len(keys), n, -1).short(), os.path.join(TMP, "routes", f"{L}.pt"))
         torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
         del blk
         drop_cache(os.path.join(ROOT, ck.map[f"layers.{L}.attn.wq_a.weight"]))

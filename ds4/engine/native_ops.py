@@ -79,6 +79,7 @@ class NativeGemv:
             defines.append(("SCALE_BF16", str(e << 7)))
         self.defines, self.inflight, self.n4, self.n8, self.heads, self.tokens, self.zero = defines, inflight, n4, n8, heads, tokens, zero_skipped
         nk = n4 + n8
+        self.pre = None                                             # {(x, y): (L1 address, first page, pages)}: see Prefetch
         self.dev, self.KT, self.NT, self.nk, self.psx, self.fp32, self.fid = dev, k // 32, n // 32, nk, per_slot_x, fp32, fidelity
         G = dev.compute_with_storage_grid_size()
         vc = lambda x, y: dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -102,6 +103,7 @@ class NativeGemv:
         self.out_shape = ttnn.Shape([tokens * n // (32 * heads), 32 * heads] if heads else [1, 1, 32, nk * n] if grouped else [1, nk, 32, n])
 
     def __call__(self, x, w4=None, idx=None, w8=None, out=None):
+        pre = self.pre or {}
         y = out if out is not None else ttnn.allocate_tensor_on_device(self.out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, ttnn.L1_MEMORY_CONFIG)
         KT, NT, n4, infl = self.KT, self.NT, self.n4, self.inflight
         cb = lambda i, fmt, page, n, extra=(): ttnn.CBDescriptor(total_size=page * n, core_ranges=self.cores, format_descriptors=[
@@ -120,7 +122,7 @@ class NativeGemv:
         rr, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, u0, m, sender, rect, ndest, xb, i, nc in self.work:
             rr[c.x][c.y] = [x.buffer_address(), t4.buffer_address(), ti.buffer_address(), u0, m, 0 if sender else 255, *rect, t8.buffer_address(),
-                            ndest, xb, i, nc]
+                            ndest, xb, i, nc, *pre.get((c.x, c.y), (0, 0, 0))]
             rw[c.x][c.y] = [y.buffer_address(), i, nc]
         cfg = ttnn.ComputeConfigDescriptor()
         cfg.math_fidelity = self.fid; cfg.fp32_dest_acc_en = self.fp32; cfg.math_approx_mode = True
@@ -134,6 +136,42 @@ class NativeGemv:
         io = [x] + [t for t in (w4, idx, w8) if t is not None] + [y]
         return ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, semaphores=[
             ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)], cbs=cbs))
+
+
+class Prefetch:
+    """SRAM as a prefetch buffer: while an op that leaves DRAM idle runs on some cores, the other cores copy the first pages of
+    their share of the next FP8 matrix into their own L1. attach(program, busy) adds that copy to the op's program; the GEMV
+    (`target`, an Fp8Dense) then reads those pages locally and only the rest from DRAM. One buffer serves all targets in turn."""
+
+    def __init__(self, dev, pages):
+        self.dev, self.pages = dev, pages
+        G = dev.compute_with_storage_grid_size(); nc = G.x * G.y
+        self.grid = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
+        mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(self.grid, [pages, 1024], ttnn.ShardOrientation.ROW_MAJOR))
+        self.buf = ttnn.allocate_tensor_on_device(ttnn.Shape([nc * pages, 1024]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, dev, mem)
+
+    def plan(self, target, busy, pages):
+        """The first `busy` cores belong to the host ops; every other core holds up to `pages` pages of its share. Sets target.op.pre."""
+        op, kb = target.op, target.op.KT // 4; plan = {}
+        assert op.nk == 1 and op.n8 == 1
+        for c, _u, _n, _s, _r, _nd, _xb, i, nc in op.work:          # the split native_gemv_reader.cpp makes
+            q, r = divmod(op.NT, nc); sh = nc - r
+            n = min((q + (i >= sh)) * kb, pages, self.pages)
+            if n and i >= busy:
+                plan[(c.x, c.y)] = (self.buf.buffer_address(), (i * q + max(0, i - sh)) * kb, n)
+        op.pre = plan
+        return sum(v[2] for v in plan.values()) * 4096 / 1e6        # MB
+
+    def kernel(self, target, busy, lo, hi):
+        """The copy of pages lo..hi-1 per core, to run inside a program that uses only the first `busy` cores."""
+        G, op, C = self.dev.compute_with_storage_grid_size(), target.op, ttnn.CoreCoord
+        y, x = divmod(busy, G.x); r = {ttnn.CoreRange(C(0, y + (x > 0)), C(G.x - 1, G.y - 1))}
+        if x:
+            r.add(ttnn.CoreRange(C(x, y), C(G.x - 1, y)))
+        return ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "prefetch.cpp"), core_ranges=ttnn.CoreRangeSet(r),
+                                     compile_time_args=[op.NT, op.KT // 4, G.x, G.x * G.y] + list(ttnn.TensorAccessorArgs(target.w).get_compile_time_args()),
+                                     common_runtime_args=[target.w.buffer_address(), self.buf.buffer_address(), lo, hi],
+                                     config=ttnn.ReaderConfigDescriptor(), compiler_include_paths=[KDIR])
 
 
 class Route:

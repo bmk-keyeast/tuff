@@ -71,9 +71,14 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
    ![multi-token](docs/multitoken.png)
 2. **Fused custom kernels: done, −440 µs per layer** (1322 → 885). It is the biggest win of this round.
-3. **SRAM residency: not worth it any more.** With interleaved pages a weight in L1 saves 0.4–0.9 µs per MB (wq_b: 32 µs
-   for 42 MB), and 75 MB no longer fits next to the op buffers. A core-local layout could save more (*estimate*: ~70 µs
-   for wq_b) for the one layer per card that would fit.
+3. **SRAM: weak as a store, useful as a prefetch buffer.**
+   - *Resident weights* (interleaved pages): 0.4–0.9 µs saved per MB (wq_b: 32 µs for 42 MB), and 75 MB no longer fits next to the
+     op buffers.
+   - *Prefetch* (S29): while the HC and attention ops run on a few cores, the idle cores copy the next dense matrix's first pages into
+     their own L1. Layer 881 → **860 µs**, identical output, ~0.25 MB per core. Pages in the reading core's own L1 save ~1.8 µs per MB.
+     It only works once the host op's own small tensors (HC matrix, rope table) are in L1 too: otherwise their DRAM reads
+     queue behind the prefetch and everything gained is lost. Measured in `bench/s29_prefetch.py`, not yet wired into `Layer`.
+   - *Expert cache* (*estimate*): an expert is 20 MB, so at most ~6 of the ~1500 experts on a card fit. Neighbouring tokens share only 1–2 of 6.
 4. **FP4 direct decode: a capacity *and* a speed win.** The previous README called it a capacity lever only. That was wrong:
    six experts take 358 µs instead of 521.
 5. **Device-side positions: done, free.** One trace serves every position.
