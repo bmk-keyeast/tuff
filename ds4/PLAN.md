@@ -15,13 +15,14 @@ candidate source), 21 (ratio-1 consumer) cover every attention variant.
 |---|---|---|---|
 | S1 | Fixed cost per device op, eager vs trace | `bench/s1_dispatch.py`, `bench/s1b_matmul_floor.py` | done |
 | S2 | Batch-1 GEMV DRAM bandwidth per format and program config | `bench/s2_gemv_bw.py`, `s2b_gemv_sweep.py`, `s2c_tiny_tile.py` | done |
-| S3 | Routed experts picked on device (`sparse_matmul` gather), full MoE | `bench/s3_moe.py` | done (stage 4 fix pending) |
-| S4 | Every dense op of one layer at real shapes, tuned configs | `engine/layer.py` + `bench/s4_layer.py` | next |
-| S5 | Attention: window 128 + top-512 compressed, 64 heads × 512, sink | in S4 | |
-| S6 | L1 (SRAM) residency for router / indexer / small weights | | |
-| S7 | Real weights: format loss (S7a), one layer on card vs CPU reference (S7b) | `bench/s7a_format_snr.py` | S7a done |
-| S8 | One full decode layer traced: per-layer time, t/s for p150a-only placements | | |
-| S9 | Kernel optimization on what S4–S8 show is slow (op fusion, custom kernels via `ttnn.generic_op`) | | |
+| S3 | Routed experts picked on device (`sparse_matmul` gather), full MoE | `bench/s3_moe.py` | done, now `GateRoute` + FP4 experts (S21, S23) |
+| S4 | Every dense op of one layer at real shapes, tuned configs | `engine/layer.py` | done (S12, S13, S22) |
+| S5 | Attention: window 128 + top-512 compressed, 64 heads × 512, sink | `bench/s25_attention.py`, `s30`, `s31` | done |
+| S6 | L1 (SRAM) residency for router / indexer / small weights | `bench/s15_l1_weights.py`, `s27`, `s29` | done: prefetch only |
+| S7 | Real weights: format loss (S7a), one layer on card vs CPU reference (S7b) | `bench/s7a_format_snr.py`, `engine/test_steps.py` | done |
+| S8 | One full decode layer traced: per-layer time, t/s for p150a-only placements | `bench/s8_layer_time.py`, `s53_model.py` | done |
+| S9 | Kernel optimization on what S4–S8 show is slow (op fusion, custom kernels via `ttnn.generic_op`) | S20–S51, S63–S66 | done |
+| – | Split over the homelab's GPUs, their speeds, mixed quantization | | open |
 
 ## Results so far
 
@@ -138,9 +139,9 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S49 pages in flight | `bench/s49_inflight.py` | 2 instead of 4 for the experts: W13 253 → 240 µs, with 18 experts 628 → 586 and W2 328 → 304. Dense matrices keep 4 |
 | S50 norms | `bench/s50_norm.py` | one op for hc_pre + norm (23 → 17 µs) and for both q and kv (28 → 16), errors halved or better |
 | S51 draft head | `bench/s51_draft_head.py` | five drafts 2475 → 1365 µs with a bfp4 head and a bfp8 Markov matrix; 87 % the same drafts as exact heads, ≤ 0.5 % fewer tokens per step |
-| | | After S45–S51: layer 0 837 → 763 µs, 4 tokens 1504 → 1345, compressed layer 887 → 815, chain of S44 1989 → 1849 |
+| | | After S45–S51: layer 0 837 → 763 µs, 4 tokens 1504 → 1345, compressed layer 887 → 815, chain of S44 1989 → 1849. After S65: 751, 1336, 800 |
 | S52 expert pool | `bench/s52_pool.py` | 8 of 8 experts reach their slots unchanged, also after an eviction; routing through the expert → slot table gives the same slots, experts and weights, 8 of 8 |
-| S53 whole model | `bench/s53_model.py` | 40 layers, engram, head on one card, 12 tokens of a Korean text, 1201 experts: 12 of 12 next tokens as the reference with activation quantization; 35.6 ms per token on the card, 38.5 with the host's part (the sum of the parts was 35.5) |
+| S53 whole model | `bench/s53_model.py` | 40 layers, engram, head on one card, 12 tokens of a Korean text, 1201 experts: 12 of 12 next tokens as the reference with activation quantization; 35.6 ms per token on the card, 38.5 with the host's part (the sum of the parts was 35.5). After S65: 35.1 and 37.3, same tokens |
 | S54 ties | `bench/s54_ties.py` | every layer on the reference's input: error 0.35 %, at most 0.93 %; other experts in 6 of 480 cases, scores ≤ 0.0006 apart. So the steps in the free run's error are ties, not a fault of a layer |
 | Generation | `generate.py` | `대한민국의 수도는` → `서울특별시이다. 대한민국 헌법`, the card alone, greedy, 196 experts replaced on the way; 10–29 s per new token from the hard disk |
 | | | The same from an SSD cache of packed experts (`DS4_PACKED`): 0.9–2.4 s per new token. Code text, 8 tokens: 8 of 8 next tokens as `ideal`, 7 of 8 as `aq` |
@@ -148,13 +149,14 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S56 whole model, 4 tokens per step | `bench/s56_multi_model.py` | 40 layers, 12 tokens of the Korean text in steps that keep 3, 4, 1, 2, 2: 12 of 12 next tokens as `aq`, 11 of 12 as `ideal`, like one token at a time; 49.8 ms per step for the traces, 55–61 with the host's part. A repeated step gives the same tokens |
 | S57 draft layers on the card | `bench/s57_draft.py`, `ref_draft.py` | the three draft layers, `main_proj` and the head in one trace: 4.4–4.6 ms for 5 drafts. Error 0.6–0.7 % (median) against the reference without activation quantization. Right drafts of 3, 55 passes: code 2.04 (reference 2.04), Korean 0.80 (0.89) |
 | S58 parts of a step | `bench/s58_step_parts.py` | 4 tokens, 12.9 distinct experts per layer: 40 layers 50.3 ms, head 1.1, host 4–5. Free places of a step used to pick experts of their own: 1 token took 54.0 ms and 11.5 experts per layer. The router now skips them: 43 / 48 / 53 / 57 ms for 1 / 2 / 3 / 4 tokens. Then the host: the check for missing experts as one array operation, one input tensor instead of three: 41.2 / 46.1 / 50.9 / 53.8 ms |
-| S59 speed in the engine | `bench/s59_speed_in_engine.py` | S58's step times with the acceptance of 1257 tokens, drafts by confidence: 43.5 tok/s, 1.67× (always 3: 42.7); the estimate from single parts (S40) was 1.67× too |
+| S59 speed in the engine | `bench/s59_speed_in_engine.py` | S58's step times with the acceptance of 1257 tokens, drafts by confidence: 43.8 tok/s, 1.63× of the 26.8 without drafts (always 3: 42.9). Before S65: 43.5; the estimate from single parts (S40) was 1.67× |
 | S60 slices | `bench/s60_partial_rows.py` | what the homelab needs: a share of a dense matrix's rows. Time does not fall with the bytes when the input is wide: 1/16 of wo_b (6 % of the bytes) still takes 37 of 98 µs, because one core makes a whole output tile and most cores idle |
 | S61 a program that stays on the card | `bench/s61_stay.py` | multicast of 10 KB to 99 cores and a piece back from each: 2.05 µs (64 B: 1.92), no dispatch. Host → card → 99 cores → host, 10 KB each way, over sockets from Python: 16 and 31 µs (medians of two runs, the host's clock varies); copy + trace + read: 53 and 85. No weights are read in this test |
 | S62 PCIe and the host's software | `bench/s62_pcie.py` | the card reads host memory in 1.3 µs + bytes at 6.3 GB/s (Gen2 x16, one read at a time). Of a 17–23 µs round trip 14–20 are inside the two socket calls on the host |
 | S63 cores that share an output tile | `bench/s63_parts.py` | alone hardly better (wo_b 1/16: 37 → 34 µs); S64 (`s64_floor.py`): the floor is the input's multicast, 13 of 34 µs |
 | S65 multicast size | `bench/s65_xchunk.py` | 24–32 tiles of x at once instead of 8: same bits, up to 30 % off small products, nothing lost on whole matrices; now the default |
 | S66 slices again | `bench/s66_slices.py` | both together: wo_b 1/4 46 → 33 µs, 1/8 41 → 25, 1/16 37 → 22; w13 1/8 26 → 16; one FP4 expert W13 57 → 50, W2 41 → 38. Whole model after it (S56, S58): same tokens, 41.1 / 45.7 / 50.2 / 53.4 ms for 1–4 tokens (before 41.2 / 46.1 / 50.9 / 53.8) |
+| Homelab (*estimate*) | | another session's simulation with S66's table: 42 / 61 tok/s (without / with drafts) with first engines on the other GPUs, 58 / 75 with resident kernels, 74 / 95 with every planned optimization. README: what is assumed |
 | Session | `engine/session.py`, `bench/test_session.py` | prefill, drafts, stop tokens, caches kept over turns, sampling without changing the distribution: 9000 random turns against a stand-in model, 0 wrong |
 | Server | `server.py`, `bench/test_server.py` | OpenAI-compatible HTTP over the session; HTTP side tested with a stand-in engine, 11 of 11. On the card: two chat turns answered right, 17 of 29 prompt tokens of the second reused |
 | Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |

@@ -38,7 +38,7 @@ steps = [("first draft (S8)", 3809, GRAY), ("ttnn ops, tuned (S9-S19), bfp8 weig
          ("dense weights in their own FP8, shared expert in the same op (S22)", 1322, BLUE),
          ("fused routing, hyper-connection and attention ops (S23-S25)", 885, BLUE),
          ("SRAM prefetch of the next dense weights (S29)", 861, BLUE), ("each expert's second input multicast to its cores (S34)", 837, BLUE),
-         ("gate, activation, sums and norms fused; 2 pages in flight (S48-S50)", LAYER, BLUE)]
+         ("gate, activation, sums and norms fused; larger multicasts (S48-S50, S65)", LAYER, BLUE)]
 fig, ax = plt.subplots(figsize=(8, 3.6))
 ys = list(range(len(steps)))[::-1]
 for y, (lab, v, c) in zip(ys, steps):

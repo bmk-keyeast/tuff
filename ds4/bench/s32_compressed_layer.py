@@ -28,7 +28,7 @@ rel = ((got - want).norm() / want.norm()).item(); pc = torch.corrcoef(torch.stac
 print(f"layer 3 attention, position {P}, {n} compressed rows: rel err {rel:.4f}, PCC {pc:.6f}", flush=True)
 ta = time_trace(dev, lambda: lay.attention(X), iters=50) * 1e6
 # whole layer
-base = Layer.__new__(Layer); base._get = None; base.dev, base.expert_fmt, base.n_experts, base.L, base._ck, base.T = dev, "fp4", LY.E, 0, ck, 1; base.upload_experts()
+base = Layer.__new__(Layer); base._get, base.k = None, LY.K; base.dev, base.expert_fmt, base.n_experts, base.L, base._ck, base.T = dev, "fp4", LY.E, 0, ck, 1; base.upload_experts()
 lay.share_experts(base); H, PRE = torch.zeros(32, 5120), torch.zeros(32, 32); H[:4] = d["h_in"][0, 0].float(); PRE[0, :4] = d["pre_in"][0, 0].float(); H, PRE = tile(H, dev), tile(PRE, dev)
 full = torch.arange(512).view(1, -1) * 3; lay.far["idx"] = rm(full.to(torch.uint32), ttnn.uint32, L1)          # 512 real reads
 tl = time_trace(dev, lambda: lay.forward(H, PRE), iters=50) * 1e6

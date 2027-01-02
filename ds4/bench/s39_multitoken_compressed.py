@@ -15,7 +15,7 @@ cache = rm(src["attn.compress_kv_cache"][0].bfloat16(), ttnn.bfloat16, ttnn.DRAM
 for T in (1, 2, 3, 4, 5):                                             # 6 tokens would need 120 cores for the attention op (110 exist)
     lay = Layer(cfg, ck, 3, blk, expert_fmt="fp4", dense_fmt="fp8", tokens=T, load_experts=False, prefetch=pf)
     if base is None:
-        base = Layer.__new__(Layer); base._get = None; base.dev, base.expert_fmt, base.n_experts, base.L, base._ck, base.T = dev, "fp4", LY.E, 0, ck, 1; base.upload_experts()
+        base = Layer.__new__(Layer); base._get, base.k = None, LY.K; base.dev, base.expert_fmt, base.n_experts, base.L, base._ck, base.T = dev, "fp4", LY.E, 0, ck, 1; base.upload_experts()
     lay.share_experts(base); lay.far = dict(cache=cache, idx=rm(torch.stack([torch.arange(512) * 3 + t for t in range(T)]).to(torch.uint32), ttnn.uint32, L1)); lay.load_state(d["state"], P)
     H, PRE = torch.zeros(32, 5120), torch.zeros(32, 32)
     for t in range(T): H[4 * t:4 * t + 4] = d["h_in"][0, 0].float(); PRE[t, 4 * t:4 * t + 4] = d["pre_in"][0, 0].float()

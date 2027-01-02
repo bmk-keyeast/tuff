@@ -3,7 +3,8 @@
 Measurements and an engine for the decode step of **DeepSeek-V4.1-Flash-1214** on a single **p150a** card. The weights
 stay in the checkpoint's own formats (FP4 experts, FP8 dense, bf16 head) and are multiplied as they are. The full model
 (~510 GB) does not fit on one card (32 GB), but the experts a short text uses do: **all 40 layers and the head run on one card, on real tokens**
-([The whole model on one card](#the-whole-model-on-one-card)).
+([The whole model on one card](#the-whole-model-on-one-card)). As one of
+several cards it takes slices of a layer: [A slice of the model](#a-slice-of-the-model-the-card-in-a-larger-machine).
 
 All times were measured **on the card by trace replay** (`begin_trace_capture` / `execute_trace`): no PCIe traffic and no
 Python dispatch inside the timed region. Numbers marked *estimate* are calculated from measured parts.
@@ -14,17 +15,18 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 
 | | |
 |---|---|
-| Window layer (layer 0, real weights) | **0.76 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
-| Compressed-attention layer (38 of 40), 512 picked rows | **0.82 ms**; layers 2 → 3 chained with their own experts match the reference (error 0.4–0.6 %) |
+| Window layer (layer 0, real weights) | **0.75 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
+| Compressed-attention layer (38 of 40), 512 picked rows | **0.80 ms**; layers 2 → 3 chained with their own experts match the reference (error 0.4–0.6 %) |
 | Output head, same token as the full bf16 head | **1.01 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
-| **Whole model, one token (measured)**, its experts on the card | **35.6 ms** = 28.1 tokens/s, 38.5 ms = 26 tokens/s with the host's part; the sum of the separately measured parts says 35.5 |
+| **Whole model, one token (measured)**, its experts on the card | **35.1 ms** = 28.5 tokens/s, 37.3 ms = 26.8 tokens/s with the host's part; the sum of the separately measured parts says 34.9 |
 | Whole model against DeepSeek's `model.py` | 12 of 12 next tokens the same as the checkpoint as it is meant to run; every layer on its own within 0.35 % (worst 0.93 %) |
 | Weights on the card per layer | experts 576 B per tile instead of 1088 (**1.89× more experts per GB**), dense 1024 instead of 1088 |
 | Weight exactness | FP4: bit-exact. FP8: 122–161 dB (0–0.04 % of the values, the smallest ones, lose their last bits) |
 | Error of a weight product | 0.17 %, down from 0.8–1.9 % with bfp8 copies |
 | Against DeepSeek's `model.py` on the CPU, 12 consecutive steps | relative error 0.004–0.008 when the experts agree; 11 of 12 steps pick the same 6 experts, the other is a tie (below) |
-| 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 1.01 / 1.16 / 1.26 / 1.42 ms |
-| **Speculative decoding in the whole model** | 4 tokens per step in **53.8 ms**, drafts 5.8 ms, both measured with the host's part. With the draft acceptance of 1257 tokens that is **43.5 tokens/s**, 1.67× (*estimate*): code 55.9, English prose 37.3, Korean 36.9 |
+| 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 0.99 / 1.15 / 1.25 / 1.42 ms |
+| **Speculative decoding in the whole model** | 4 tokens per step in **53.4 ms**, drafts 5.8 ms, both measured with the host's part. With the draft acceptance of 1257 tokens that is **43.8 tokens/s**, 1.63× (*estimate*): code 56.3, English prose 37.5, Korean 37.1 |
+| A program that stays on the card | input to 99 cores and a piece back from each in **2.05 µs**, without weights |
 | One trace for every position | yes: the position is a device tensor (checked over 40 consecutive positions) |
 
 ![model parts](docs/model_parts.png)
@@ -58,6 +60,13 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
   (EXL-style, different bits per layer or expert) needs only another slot type: any 8-level code works by changing the
   table.
 
+### Feeding the cores
+
+- **The input x** goes to all cores by multicast, 24–32 tiles at a time (8 until S65). Same bits, nothing lost on whole matrices, up to 30 % off small ones: a flag
+  and a wait per piece were the floor of a small product.
+- **Few output rows** (`parts`, S63): normally one core makes a whole output tile, so a matrix with 10 tile rows would leave 100 cores idle. Then up to 8 cores
+  share a tile, each multiplies a part of x, and the first one adds the partial sums in fp32.
+
 ### The other fused ops
 
 | Op | Cores | Time | Replaces |
@@ -83,18 +92,18 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 ## The five ideas of the last round, measured
 
-1. **Several tokens per step (speculative decoding): worth it, 1.67× on average (estimate).** The checkpoint's draft head is **DSpark**: 3 small layers
+1. **Several tokens per step (speculative decoding): worth it, 1.63× on average (estimate, S59).** The checkpoint's draft head is **DSpark**: 3 small layers
    (128 experts, top-3) that draft 5 tokens in one pass.
-   - *Step cost* (measured): a compressed layer takes 1.24 / 1.42 / 1.55 / 1.75× one token's time for 2 / 3 / 4 / 5 tokens.
+   - *Step cost* (measured): a compressed layer takes 1.24 / 1.44 / 1.57 / 1.77× one token's time for 2 / 3 / 4 / 5 tokens.
    - *Acceptance* (measured with the whole model on the CPU, 4 texts × 320 tokens, greedy): the first draft is right 72 % of the time, and
      later ones 71–84 % once all before them were. A step with 3 drafts yields 2.63 tokens (code 3.38, English prose 2.27, Korean 2.16).
    - *Draft cost*: 4.8 ms per pass (three layers of about 1.1 ms, the heads 1.4 ms; all measured), 14 % of a plain step.
    - *How many drafts*: DSpark's confidence head is well calibrated (drafts it calls 0.38 / 0.62 / 0.86 sure are right 33 / 64 / 91 % of the time). Checking
-     as many drafts as pay off at that confidence gives 1.67× against 1.53× with a fixed 3, at no cost in the output. (Where the text left the greedy
+     as many drafts as pay off at that confidence gave 1.67× against 1.53× with a fixed 3 (S40, before the engine could do it), at no cost in the output. (Where the text left the greedy
      path, the outcome is unknown and counts as its confidence, in both numbers.)
 
    ![multi-token](docs/multitoken.png)
-2. **Fused custom kernels: done, −560 µs per layer** (1322 → 763, prefetch and S49 included). It is the biggest win of these rounds.
+2. **Fused custom kernels: done, −570 µs per layer** (1322 → 751, prefetch, S49 and S65 included). It is the biggest win of these rounds.
 3. **SRAM: weak as a store, useful as a prefetch buffer.**
    - *Resident weights* (interleaved pages): 0.4–0.9 µs saved per MB, and 75 MB no longer fits next to the op buffers.
    - *Prefetch* (S29, **in the engine**): while the HC and attention ops run on a few cores, the idle cores copy the next dense matrix's first
@@ -111,10 +120,11 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 - **Prefetching the shared expert into SRAM** during the gate (S49 round): the product gains 2 µs, the ops that carry the copy lose 19. Only the 16 cores that
   work on that expert finish earlier.
+- **Sharing output tiles between cores alone** (S63): 37 → 34 µs for the smallest slice of wo_b. Only together with larger multicasts is it worth it (22 µs).
 - **Draft candidates from the base logits alone**: DSpark's Markov correction is large, 256 candidates hold the right draft in only 56 % of the cases.
 - **Sharing the gate's input by multicast**: 45 µs instead of 32. The product then waits for all of x.
 - **Host-side routing** (read the logits, top-6 on the CPU, write the ids back): 582 µs per layer, against 16 µs in
-  one trace. PCIe Gen2 and the round trip rule it out.
+  one trace. Even a program that stays on the card needs 16–31 µs for one round trip to a Python host (S61).
 - **`generalized_moe_gate`** (9.6 µs, one op): it selects in bf16 and picked a wrong expert set for 192 of 200 hard
   cases. A hybrid would need a `gather` (40 µs), which costs the saving.
 - **`unified_routed_expert_moe`** with V4's `ClampedSiluGlu` activation, used for decode: 960 µs for 6 experts
@@ -157,7 +167,7 @@ Measured in this round and dropped:
 4. **"Lossless" has one footnote**: the FP8 scale change above. Scaling per output column would shrink it further; not done.
 5. **The multi-token step was checked on one stretch of 12 tokens.** Its cost depends on how many experts neighbouring tokens
    share: 10–11 distinct ones for 2 tokens, 23–26 for 6.
-6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 763 µs is 84 % of that bandwidth, so the next
+6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 751 µs is 85 % of that bandwidth, so the next
    gains are in bytes (fewer bits) or tokens per read, not in op count.
 7. **The overflow above was in the engine for two rounds.** The 12 test steps contain no large activation, so they could not show it; real engram
    rows did. Twelve good steps are not proof for a whole model.
@@ -168,6 +178,8 @@ Measured in this round and dropped:
     token left out would need to win; it was below 6 in 6 of the 1257 cases (lowest 3.9), where a caller that wants certainty should read the full head.
 11. **A kernel of this project probably froze the whole PC once**: a multicast whose only receiver was its sender. The header warns about it. The kernel
     that replaced it never does that.
+12. **The slices below use random weights** and were traced op after op. The product is checked against the exact result (error 0.2 %), but no program that stays on the card
+    has multiplied with real weights yet, and the homelab figures rest on assumed speeds of four other GPUs.
 
 ## The whole model on one card
 
@@ -184,8 +196,8 @@ Measured with the first 12 tokens of a Korean text (`bench/s53_model.py`), which
 | Experts that differ there | in 6 of 480 cases, always one of six, always a tie: the two scores are at most 0.0006 apart |
 | Free run, error after 40 layers | 0.7–8 %. It grows in steps, where such a tie falls the other way; `aq` differs from `ideal` by 0.9–11 % in the same place |
 | Experts that differ in the free run | 54 of 480; between `aq` and `ideal` it is 120 of 480 |
-| Time per token on the card | 35.6 ms, 40 layer traces and the head in a row, every expert already there |
-| With the host's part (inputs, token, experts picked) | 38.5 ms, 38.3–38.8 over the 12 tokens |
+| Time per token on the card | 35.1 ms, 40 layer traces and the head in a row, every expert already there |
+| With the host's part (inputs, token, experts picked) | 37.3 ms, 36.3–37.3 over the 12 tokens |
 
 `generate.py` lets the card continue a text by itself (greedy). Prompt `대한민국의 수도는` ("The capital of South Korea is"); the card wrote the rest:
 
@@ -206,13 +218,13 @@ every expert already there:
 
 | | |
 |---|---|
-| Step with 1 / 2 / 3 / 4 tokens | 41.2 / 46.1 / 50.9 / 53.8 ms, host included (6.0 / 8.6 / 11.1 / 12.9 distinct experts per layer) |
+| Step with 1 / 2 / 3 / 4 tokens | 41.1 / 45.7 / 50.2 / 53.4 ms, host included (6.0 / 8.6 / 11.1 / 12.9 distinct experts per layer) |
 | Draft pass | 4.3 ms on the card, 5.8 with the host's part |
 | 4 tokens per step against the reference | the same 12 of 12 (`aq`) and 11 of 12 (`ideal`) as one token at a time; rejected tokens leave no trace |
 | Draft layers against the reference | error 0.6–0.7 %; right drafts of 3: 2.04 on code (reference 2.04), 0.80 on Korean prose (reference 0.89), 55 passes each |
 | Generated text | the same as one token at a time (Korean, 9 tokens) |
 | Speed of that text | 38.4 tok/s in 4 steps; an earlier run of 23 tokens with always three drafts: 28.6 tok/s. Too short for an average |
-| Average (*estimate*: these times with `accept.py`'s rates, 1257 tokens, `bench/s59_speed_in_engine.py`) | 43.5 tok/s against 26 without drafts: code 55.9, English markdown 42.9, English prose 37.3, Korean prose 36.9 |
+| Average (*estimate*: these times with `accept.py`'s rates, 1257 tokens, `bench/s59_speed_in_engine.py`) | 43.8 tok/s against 26.8 without drafts: code 56.3, English markdown 43.2, English prose 37.5, Korean prose 37.1 |
 
 These rates hold for steps that find every expert on the card. A new text does not: see above.
 
@@ -222,20 +234,56 @@ These rates hold for steps that find every expert on the card. A new text does n
 pays for the added tokens alone. Context: 2048 tokens. No tools, no images. First real chat, every expert from the hard disk: 16 prompt tokens and a 2-token answer took 476 s and 2053
 expert loads, the next question (17 of 29 tokens reused) 196 s.
 
+## A slice of the model: the card in a larger machine
+
+The model does not fit on one card, so the card will share each layer with other GPUs: some rows of the dense matrices, some of the experts. Measured (`bench/s66_slices.py`),
+µs, in brackets before S63/S65:
+
+| Dense matrix (FP8) | MB | all rows | 1/2 | 1/4 | 1/8 | 1/16 |
+|---|---:|---:|---:|---:|---:|---:|
+| wq_b (1280 inputs) | 41.9 | 87.8 | 48.3 | 27.2 | 14.8 | 10.3 |
+| wo_b (8192) | 41.9 | 97.7 | 56.2 | 32.9 (46.2) | 25.4 (41.1) | 21.7 (36.7) |
+| shared w13 (5120) | 23.6 | 56.2 | 34.2 | 20.5 (29.0) | 16.4 (25.8) | 15.8 (23.6) |
+| shared w2 (2304) | 11.8 | 28.5 | 16.0 | 12.0 (14.4) | 10.5 (12.9) | 10.4 (12.1) |
+| wq_a + wkv (5120) | 9.2 | 29.8 (32.0) | 19.1 (28.0) | 16.2 (25.2) | 15.7 (23.7) | 15.6 (21.5) |
+
+| Experts of one layer at once (FP4) | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| W13 | 50.1 | 78.7 | 134.6 | 256.5 | 469.7 |
+| W2 | 37.5 | 49.0 | 79.0 | 137.7 | 248.6 |
+
+- **Slices below 1/8 do not pay**: the time stops falling at 10–22 µs, the cost of bringing a wide x to the cores.
+- **Experts are cheaper in groups**: 88 µs for one, 49 each for eight.
+- **Talking to the host** (`s61_stay.py`, `s62_pcie.py`): the card's own part of a stage is 2.05 µs. The card reads host memory in 1.3 µs plus the bytes at 6.3 GB/s (Gen2 x16;
+  a faster link changes only the second part). A round trip with 10 KB each way took 16 and 31 µs in two runs, most of it in ttnn's socket calls from Python. Copy, trace and read, the way the engine
+  works today, took 53 and 85 µs.
+
+**What this means for the homelab** (*estimate*, simulated with the routes of 12 real texts; only the p150a's figures are measured, those of the V100, MI50, 4060 Ti and 2080 Super are assumptions):
+
+| Engine on the other GPUs | without drafts | with DSpark drafts |
+|---|---:|---:|
+| first version | 42 tok/s (37–45) | 61 (55–66) |
+| kernels that stay resident | 58 (54–60) | 75 (71–80) |
+| the same with every planned lossless optimization | 74 (71–76) | 95 (89–100) |
+
+Brackets: 10th to 90th percentile over the assumptions. The p150a's best job there is the often used experts, the draft layers and 9–31 % of the large dense matrices. Whether its fixed cost per
+stage is 5 or 16 µs moves the result by only 1–3 tok/s, so the next thing to measure is the other GPUs.
+
 ## What is left
 
-1. A text longer than about 28 tokens wants more experts than one card and 49 GB of SSD cache hold; the rest comes from a hard disk. The other cards of the lab have to hold them.
+1. A text longer than about 28 tokens wants more experts than one card and 49 GB of SSD cache hold; the rest comes from a hard disk. The other cards of the lab have to hold them: the engine still has to be split
+   over them, and their speeds measured.
 2. Local engram tables (two of 101 GB). Until then `server.py` starts only with `--remote-engram`, because the rows it fetches tell something about the text.
 3. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
 4. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
-5. What is not weight streaming is now about 120 µs of a layer's 763. Further fusing has little left to win.
+5. What is not weight streaming is now about 110 µs of a layer's 751. Further fusing has little left to win.
 6. Compressed attention for 6 tokens at once: needs 120 cores as built, 110 exist.
 
 ## Device and software (measured)
 
 - p150a, firmware **19.18.0** (flashed from 18.10), KMD 2.14.0, tt-metal / ttnn **0.85.0**, SFPI 8.6.0.
 - PCIe trains at **Gen2 x16** (5 GT/s) on this X99 board, even under load; the root port's maximum is Gen3.
-  H2D ~5 GB/s, D2H 0.74 GB/s.
+  H2D ~5 GB/s, D2H 0.74 GB/s through ttnn's copies; the card itself reads host memory at 6.3 GB/s, 1.3 µs latency.
 - 8 GDDR6 banks, 11×10 worker grid, AICLK 1350 MHz while a device is open.
 - The `generalized_moe_gate` / `deepseek_moe_gate` kernels need headers that the 0.85.0 wheel does not ship
   (`device/unified_kernels/*.hpp`). They were copied from the v0.85.0 source tag.
@@ -251,13 +299,14 @@ python ds4/engine/test_steps.py ds4/results/ref_L0_p120_s12_noaq.pt fp4         
 python ds4/bench/s8_layer_time.py 0 fp4                                         # layer time by trace replay
 python ds4/bench/s26_multitoken.py                                              # 1-6 tokens per step
 python ds4/bench/s32_compressed_layer.py                                        # compressed layer (s37 sources, s41 engram, s43 head)
+python ds4/bench/s66_slices.py dense      # or: experts                         # slices for a larger machine (s61 resident program, s62 PCIe)
 python ds4/bench/s40_speculation.py                                             # speed-up estimate from the measured parts
 python ds4/accept.py --len 320                                                  # draft acceptance, whole model on the CPU
 python ds4/ref_text.py "korean prose" 16                                         # CPU reference of all 40 layers for the first tokens of a text
-python ds4/bench/s53_model.py "korean prose" 12                                 # the whole model on the card against it (FORCE=1: layer by layer)
+python ds4/bench/s53_model.py "korean prose" 12 40 1210                                 # the whole model on the card against it (FORCE=1: layer by layer)
 python ds4/bench/s56_multi_model.py "korean prose" 12 4 1150                     # the same with 4 tokens per step, some of them rejected
 python ds4/ref_draft.py 160 "korean prose" && python ds4/bench/s57_draft.py "korean prose" 160 4   # the draft layers against their reference
-CHECK=1 COST=41,46,51,54 python ds4/generate.py 10 "대한민국의 수도는"            # the card continues a text, with drafts and without
+CHECK=1 COST=41,46,50,53 python ds4/generate.py 10 "대한민국의 수도는"            # the card continues a text, with drafts and without
 python ds4/server.py --remote-engram                                            # http://127.0.0.1:8150/v1
 python ds4/docs/make_charts.py                                                  # these charts
 ```

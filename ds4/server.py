@@ -120,7 +120,7 @@ def serve(engine, host, port, max_ctx=2048):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8150); p.add_argument("--slots", type=int, default=1150); p.add_argument("--context", type=int, default=2048, help="tokens the caches hold"); p.add_argument("--remote-engram", action="store_true")
-    p.add_argument("--cost", type=lambda s: [float(v) for v in s.split(",")], default=[41, 46, 51, 54], help="ms of a step with 0,1,2,3 drafts (S58)"); a = p.parse_args()
+    p.add_argument("--cost", type=lambda s: [float(v) for v in s.split(",")], default=[41, 46, 50, 53], help="ms of a step with 0,1,2,3 drafts (S58)"); a = p.parse_args()
     if not a.remote_engram: sys.exit("no local engram tables: their rows would be fetched from the public checkpoint, which shows something of every text. Start with --remote-engram to accept that.")
     e = make_engine(a); s = serve(e, a.host, a.port, a.context); print(f"http://{a.host}:{a.port}/v1", flush=True)
 
