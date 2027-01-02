@@ -1,0 +1,33 @@
+{
+ "head bf16, block 4, HiFi2": {
+  "us": 2919.8033499994835,
+  "rel": 0.0046906862407922745,
+  "argmax_same": 6
+ },
+ "head bf16, block 4, HiFi4": {
+  "us": 2955.417949999628,
+  "rel": 0.002373540075495839,
+  "argmax_same": 6
+ },
+ "head bf16, block 2, HiFi2": {
+  "us": 2811.05024999988,
+  "rel": 0.004690682049840689,
+  "argmax_same": 6
+ },
+ "head bfp8, block 4, HiFi2": {
+  "us": 1588.9883999989252,
+  "rel": 0.008741836063563824,
+  "argmax_same": 6
+ },
+ "argmax of 32 rows (untilize + multicore argmax)": {
+  "us": 903.4437499963133
+ },
+ "argmax of 1 row": {
+  "us": 61.79184999837162
+ },
+ "markov head (256 -> vocabulary)": {
+  "us": 174.6562499988613,
+  "rel": 0.004801205825060606,
+  "argmax_same": 6
+ }
+}

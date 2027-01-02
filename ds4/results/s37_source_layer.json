@@ -1,0 +1,33 @@
+{
+ "pos 3900": {
+  "rows_differ": 2,
+  "worst_below_cut": 4.117480057175271e-05,
+  "picked": 512,
+  "other_rows_untouched": true
+ },
+ "pos 3901": {
+  "rows_differ": 2,
+  "worst_below_cut": 0.0006613835575990379,
+  "picked": 512,
+  "key_rel": 0.005624668672680855,
+  "kv_rel": 0.004055345896631479,
+  "other_rows_untouched": true
+ },
+ "pos 3902": {
+  "rows_differ": 2,
+  "worst_below_cut": 0.00021237408509477973,
+  "picked": 512,
+  "other_rows_untouched": true
+ },
+ "pos 3903": {
+  "rows_differ": 3,
+  "worst_below_cut": 0.0003142943314742297,
+  "picked": 512,
+  "key_rel": 0.007300141733139753,
+  "kv_rel": 0.005097547080367804,
+  "other_rows_untouched": true
+ },
+ "kv_and_index_source_us": 162.4643000013748,
+ "index_source_us": 77.3524166675088,
+ "indexer_op_us": 47.30111666807109
+}
