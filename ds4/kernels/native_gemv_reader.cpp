@@ -3,7 +3,8 @@
 // column; slot -> expert by `idx` for FP4 (entries after the last used one are SKIP: the work is split over the used
 // slots), FP8 slots are stored in slot order.
 // x (rows 0..15 of every tile: 1 KB): one sender reads it from interleaved L1 and multicasts it to its rectangle in chunks
-// (more senders are slower, S21); OWNX: one x per slot, every core reads the x of the slots it works on.
+// (more senders are slower, S21). OWNX = NB > 0: one x per slot; the first core of a slot reads it and multicasts it to the slot's
+// cores (a part of a grid row, full rows, a part of a row), into x buffer (slot % NB). (Every core reading its own x: 28 us of W2's 134, S34.)
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0), w_addr = get_arg_val<uint32_t>(1), idx_addr = get_arg_val<uint32_t>(2), w8_addr = get_arg_val<uint32_t>(10);
@@ -106,16 +107,46 @@ void kernel_main() {
             b += n;
         }
     };
-    uint32_t l = u0 / NT, col = u0 % NT, slot = phys(l);
-    auto load_x = [&]() {
-        if constexpr (OWNX) {
-            cb_reserve_back(cb_x, KT);
-            const uint32_t wp = get_write_ptr(cb_x);
-            for (uint32_t k = 0; k < KT; ++k) noc_async_read(sx.get_noc_addr(slot * KT + k), wp + k * XB, XB);
+    uint32_t l = u0 / NT, col = u0 % NT, slot = phys(l), loaded = 0;
+    const uint32_t tot = (used + N8) * NT, qq = ncores ? tot / ncores : 0, sh = ncores ? ncores - tot % ncores : 0;
+    constexpr uint32_t GX = GRID_X;                      // logical grid width (the NoC x coordinates have a gap, the rows do not)
+    auto core_of = [&](uint32_t u) { return u < sh * qq ? u / qq : sh + (u - sh * qq) / (qq + 1); };       // the core that makes unit u
+    auto arrived = [&](uint32_t s) { while (!*sem[s % NS]) invalidate_l1_cache(); };
+    if constexpr (OWNX) {
+        // The sender reads x into its own buffer and sends it on from there. It is never part of a rectangle, and one receiver gets a plain
+        // write: a multicast whose only destination is the sender hangs the NoC (dataflow_api.h), and that took the whole PC down once.
+        auto vx = [](uint32_t c) { return get_arg_val<uint32_t>(18 + c); };
+        for (uint32_t s = 0; s < used + N8; ++s) {
+            const uint32_t c0 = core_of(s * NT), c1 = core_of((s + 1) * NT - 1);
+            if (c0 != core) continue;
+            const uint32_t dst = get_write_ptr(cb_x) + (s % NS) * KT * XB, sa = get_semaphore(s % NS);
+            for (uint32_t k = 0; k < KT; ++k) noc_async_read(sx.get_noc_addr(phys(s) * KT + k), dst + k * XB, XB);
             noc_async_read_barrier();
-            cb_push_back(cb_x, KT);
+            auto parts = [&](auto f) {                   // f(column 0, row 0, column 1, row 1, cores) over the cores c0 + 1 .. c1
+                if (c1 == c0) return;
+                const uint32_t b = c0 + 1, ra = b / GX, rb = c1 / GX, ca = b % GX, cb = c1 % GX;
+                if (ra == rb) { f(ca, ra, cb, ra, c1 - b + 1); return; }
+                f(ca, ra, GX - 1, ra, GX - ca);
+                if (rb > ra + 1) f(0, ra + 1, GX - 1, rb - 1, (rb - ra - 1) * GX);
+                f(0, rb, cb, rb, cb + 1);
+            };
+            parts([&](uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1, uint32_t n) {
+                for (uint32_t k = 0; k < KT; k += CH) {
+                    const uint32_t p = dst + k * XB, bytes = (KT - k < CH ? KT - k : CH) * XB;
+                    if (n == 1) noc_async_write(p, get_noc_addr(vx(a0), y0 + b0, p), bytes);
+                    else noc_async_write_multicast(p, get_noc_multicast_addr(vx(a0), y0 + b0, vx(a1), y0 + b1, p), bytes, n);
+                }
+            });
+            noc_async_write_barrier();
+            *sem[s % NS] = 1;
+            parts([&](uint32_t a0, uint32_t b0, uint32_t a1, uint32_t b1, uint32_t n) {
+                if (n == 1) noc_semaphore_set_remote(sa, get_noc_addr(vx(a0), y0 + b0, sa));
+                else noc_semaphore_set_multicast(sa, get_noc_multicast_addr(vx(a0), y0 + b0, vx(a1), y0 + b1, sa), n);
+            });
+            noc_async_write_barrier();
         }
-    };
+    }
+    auto load_x = [&]() { if constexpr (OWNX) { arrived(l); cb_push_back(cb_x, KT); ++loaded; } };
     if (nu) load_x();
     for (uint32_t u = 0; u < nu; ++u) {
         if (slot >= S8) stream.template operator()<4, 1>(sw8, (slot - S8) * NT + col, cb_w8);
@@ -126,6 +157,7 @@ void kernel_main() {
         }
     }
     while (got < CHUNKS) poll_x();
+    if constexpr (OWNX) cb_push_back(cb_x, (NS - loaded) * KT);          // the ring ends where it began
     noc_async_write_barrier();
     for (uint32_t g = 0; g < NS; ++g) *sem[g] = 0;                                           // ready for the next run of this (cached, traced) program
 }

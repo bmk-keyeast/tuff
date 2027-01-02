@@ -53,13 +53,15 @@ void kernel_main() {
     cb_pop_front(8, 1);
     auto phys = [&](uint32_t l) { return l < used ? l : S8 + l - used; };
     uint32_t l = u0 / NT, col = u0 % NT, slot = phys(l), left = nu;
-    constexpr uint32_t xoff = 0;
+    constexpr uint32_t NX = OWNX ? OWNX : 1;
+    uint32_t xoff = l % NX * KT, xn = KT;       // OWNX: number of x buffers; slot l's x sits in buffer l % OWNX; xn: tiles pushed so far
+    auto wait_x = [&](uint32_t n) { cb_wait_front(cb_x, OWNX ? xn : n); };
     bool fp8_ready = false;
     auto next = [&]() {
         --left;
         if (++col == NT) {
             col = 0; slot = phys(++l);
-            if (OWNX && left) { cb_wait_front(cb_x, KT); cb_pop_front(cb_x, KT); }      // the next slot's x
+            if constexpr (OWNX > 0) { xoff = l % NX * KT; if (left) xn += KT; }
         }
     };
     for (uint32_t u = 0; u < nu; ++u) {
@@ -76,7 +78,7 @@ void kernel_main() {
             }
             tile_regs_acquire();
             for (uint32_t k = 0; k < KT; k += 4) {
-                cb_wait_front(cb_x, xoff + k + 4);
+                wait_x(k + 4);
                 cb_wait_front(cb_w8, 4);
                 for (uint32_t i = 0; i < 4; ++i) matmul_tiles(cb_x, cb_w8, xoff + k + i, i, 0);
                 cb_pop_front(cb_w8, 4);
@@ -120,7 +122,7 @@ void kernel_main() {
         pack_reconfig_data_format(cb_out);
         pack_init(cb_out);                           // 2 faces
         matmul_init(cb_x, cb_dec, 1);
-        cb_wait_front(cb_x, xoff + KT);
+        wait_x(KT);
         cb_wait_front(cb_dec, KT);
         cb_reserve_back(cb_out, 1);
         tile_regs_acquire();
@@ -136,5 +138,6 @@ void kernel_main() {
         next();
         }
     }
-    if (!OWNX || nu) { cb_wait_front(cb_x, KT); cb_pop_front(cb_x, KT); }
+    constexpr uint32_t XN = OWNX ? OWNX * KT : KT;
+    cb_wait_front(cb_x, XN); cb_pop_front(cb_x, XN);
 }

@@ -1,0 +1,26 @@
+{
+ "before (every core reads its own x)": {
+  "W2 6 experts": 134.2,
+  "x not read": 105.9
+ },
+ "6 of 6 slots": {
+  "us": 113.67474999985916,
+  "identical": true
+ },
+ "9 of 12 slots": {
+  "us": 154.65024999912202,
+  "identical": true
+ },
+ "18 of 24 slots": {
+  "us": 296.16583333336166,
+  "identical": true
+ },
+ "23 of 36 slots": {
+  "us": 374.93506666616366,
+  "identical": true
+ },
+ "2 of 2 slots": {
+  "us": 53.610249999754465,
+  "identical": true
+ }
+}

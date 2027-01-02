@@ -72,7 +72,7 @@ class NativeGemv:
 
     def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, grouped=False, heads=0, tokens=1, zero_skipped=False,
                  fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4):
-        defines = [(d, "1") for d in defines]
+        defines = [d if isinstance(d, tuple) else (d, "1") for d in defines]
         if n8:
             e = 127 - 112 + round(math.log2(scale))                 # bf16 bits of scale * 2^-112 (native_gemv_compute.cpp)
             assert 0 < e < 255 and 2.0 ** round(math.log2(scale)) == scale
@@ -100,6 +100,11 @@ class NativeGemv:
             for i in range(nc):
                 self.work.append((ttnn.CoreCoord(i % G.x, i // G.x), 0, 0, i == 0, rect(0, G.y - 1), nc - 1, 0, i, nc))
             self.cores = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
+        # per_slot_x: x buffers per core = most slots one core works on
+        self.nx = min(nk, (-(-nk * self.NT // (G.x * G.y)) - 1) // self.NT + 2) if per_slot_x else 0
+        self.vx = [vc(x, 0).x for x in range(G.x)]
+        r = rect(0, G.y - 1); assert r[3] - r[1] == G.y - 1, r
+        self.defines.append(("GRID_X", str(G.x)))
         self.out_shape = ttnn.Shape([tokens * n // (32 * heads), 32 * heads] if heads else [1, 1, 32, nk * n] if grouped else [1, nk, 32, n])
 
     def __call__(self, x, w4=None, idx=None, w8=None, out=None):
@@ -111,7 +116,7 @@ class NativeGemv:
         half = ttnn.TileDescriptor(16, 32, False)
         cb16 = lambda i, n: ttnn.CBDescriptor(total_size=1024 * n, core_ranges=self.cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=1024, tile=half)])
-        cbs = [cb16(0, KT), cb16(16, 2), cb16(6, 1), cb(8, ttnn.uint32, 64, 1), cb(9, ttnn.uint32, 64, 1)]
+        cbs = [cb16(0, KT * max(1, self.nx)), cb16(16, 2), cb16(6, 1), cb(8, ttnn.uint32, 64, 1), cb(9, ttnn.uint32, 64, 1)]
         if n4:
             cbs += [cb(1, ttnn.bfloat4_b, 512, 16 * infl), cb(2, ttnn.uint32, 512, 2 * infl), cb(4, ttnn.bfloat8_b, 1088, 2 * KT, (5,)),
                     cb(3, ttnn.uint16, idx.buffer_aligned_page_size(), 1)]
@@ -122,20 +127,20 @@ class NativeGemv:
         rr, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, u0, m, sender, rect, ndest, xb, i, nc in self.work:
             rr[c.x][c.y] = [x.buffer_address(), t4.buffer_address(), ti.buffer_address(), u0, m, 0 if sender else 255, *rect, t8.buffer_address(),
-                            ndest, xb, i, nc, *pre.get((c.x, c.y), (0, 0, 0))]
+                            ndest, xb, i, nc, *pre.get((c.x, c.y), (0, 0, 0)), *self.vx]
             rw[c.x][c.y] = [y.buffer_address(), i, nc]
         cfg = ttnn.ComputeConfigDescriptor()
         cfg.math_fidelity = self.fid; cfg.fp32_dest_acc_en = self.fp32; cfg.math_approx_mode = True
         kern = lambda f, ct, rt, c: ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=self.cores, compile_time_args=ct,
                                                           runtime_args=rt, defines=self.defines, config=c, compiler_include_paths=[KDIR])
-        own = int(self.psx)
-        ks = [kern("native_gemv_reader.cpp", [KT, NT, KT, own, infl, rot_of(KT), 1, n4, self.n8] + acc(x) + acc(t4) + acc(ti) + acc(t8),
+        own = self.nx
+        ks = [kern("native_gemv_reader.cpp", [KT, NT, KT, own, infl, rot_of(KT), max(1, own), n4, self.n8] + acc(x) + acc(t4) + acc(ti) + acc(t8),
                    rr, ttnn.ReaderConfigDescriptor()),
               kern("native_gemv_writer.cpp", [KT, NT, n4, self.heads, self.tokens, int(self.zero)] + acc(y), rw, ttnn.WriterConfigDescriptor()),
               kern("native_gemv_compute.cpp", [KT, NT, KT, 4 if self.fp32 else 8, n4, own], ttnn.RuntimeArgs(), cfg)]
         io = [x] + [t for t in (w4, idx, w8) if t is not None] + [y]
         return ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, semaphores=[
-            ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)], cbs=cbs))
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(max(1, own))], cbs=cbs))
 
 
 class Prefetch:
