@@ -21,7 +21,7 @@ lay = Layer(cfg, ck, 3, b3, expert_fmt="fp4", dense_fmt="fp8", load_experts=Fals
 idx = torch.full((1, 512), 0xFFFFFFFF, dtype=torch.int64); idx[0, :n] = torch.arange(n)
 lay.far = dict(cache=rm(ccache[0].bfloat16(), ttnn.bfloat16, ttnn.DRAM_MEMORY_CONFIG), idx=rm(idx.to(torch.uint32), ttnn.uint32, L1))
 lay.load_state(d["state"], P)
-X = torch.zeros(32, 5120); X[0] = x[0, 0].float(); X = tile(X, dev)
+X = torch.zeros(32, 5120); X[0] = x[0, 0].float() * lay.sh; X = tile(X, dev)
 lay.hc["attn"](tile(torch.zeros(32, 5120), dev), lay.carry("attn"))           # the second half of wq_b's prefetch
 got = ttnn.to_torch(lay.attention(X)).float()[0]
 rel = ((got - want).norm() / want.norm()).item(); pc = torch.corrcoef(torch.stack([got, want]))[0, 1].item()

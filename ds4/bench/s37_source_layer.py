@@ -28,7 +28,7 @@ src = Source(cfg, ck, 2, at.freqs_cis, 2, True, C, Kd); pos = ttnn.from_torch(to
 rel = lambda a, b: ((a - b).norm() / b.norm()).item(); pad = lambda v: torch.cat([v, torch.zeros(31, v.shape[1])])
 for (p, x, qr), (wi, sc, wk, wc) in zip(xs, want):
     ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 8), p, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), pos)
-    X, Q = tile(pad(x), dev), tile(pad(qr), dev); got = set(ttnn.to_torch(src(X, Q, pos)).flatten().long().tolist()); w = set(wi.tolist()); r = p // 2
+    X, Q = tile(pad(x) / 65536, dev), tile(pad(qr) / 65536, dev); got = set(ttnn.to_torch(src(X, Q, pos)).flatten().long().tolist()); w = set(wi.tolist()); r = p // 2
     cut = sc[wi.long()].min(); far = [float((cut - sc[j]) / (sc.max() - sc.min())) for j in got - w]; e = dict(rows_differ=len(w - got), worst_below_cut=max(far, default=0.0), picked=len(got)); k, c = ttnn.to_torch(Kd).float(), ttnn.to_torch(C).float()
     if p % 2: e.update(key_rel=rel(k[r], wk), kv_rel=rel(c[r], wc)); keys[r] = k[r]; cache[r] = c[r]
     others = torch.arange(N) != r; e["other_rows_untouched"] = bool(torch.equal(k[others], keys[others]) and torch.equal(c[others], cache[others]))

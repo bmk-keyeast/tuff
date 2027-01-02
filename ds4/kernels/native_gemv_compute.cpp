@@ -4,7 +4,8 @@
 //               lies inside one FP4 scale group of 32, so bfp8 holds the values exactly.)
 //   slot >= S8: FP8 (e4m3), read by the unpacker as it is. e4m3 enters srcA with a 5-bit exponent (bias 15), x srcB with
 //               an 8-bit one (bias 127): products come out times 2^112, and the finished tile is multiplied once by
-//               SCALE_BF16 = 2^-112 * (the matrix's common scale).
+//               SCALE_BF16 = 2^-112 * (the matrix's common scale) * 2^XS. x comes in times 2^-XS: 2^112 leaves little room below
+//               fp32's limit. SCALE4_BF16 = 2^XS undoes that for the FP4 slots.
 // LoFi uses 5 significant bits of srcA; FP4 has 2 and e4m3 has 4, so the weights enter the product exactly.
 // HiFi3 (the default) adds the low bit of x that LoFi drops: +2 % time, a third of the error (S21).
 #include <cstdint>
@@ -25,7 +26,7 @@ inline void force_exp(uint32_t on) {   // on: unpacker 0 uses exponent 127 for e
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 }
 #endif
-#if defined(TRISC_MATH) && defined(SCALE_BF16)
+#if defined(TRISC_MATH) && (defined(SCALE_BF16) || defined(SCALE4_BF16))
 template <uint32_t A>
 inline void rescale_body() {                       // rows 0..15 (faces 0 and 1) of DEST tile 0
     TTI_SFPLOAD(p_sfpu::LREG0, 3, ADDR_MOD_7, A);
@@ -34,9 +35,10 @@ inline void rescale_body() {                       // rows 0..15 (faces 0 and 1)
     TTI_SFPSTORE(p_sfpu::LREG0, 3, ADDR_MOD_7, A);
     if constexpr (A + 2 < 32) rescale_body<A + 2>();
 }
+template <uint32_t S>
 inline void rescale() {                            // L0-L2 and L4-L6 hold the FP4 table: only L0 is saved
     TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG7, 0);
-    TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_FLOATB, SCALE_BF16);
+    TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_FLOATB, S);
     rescale_body<0>();
     TTI_SFPMOV(0, p_sfpu::LREG7, p_sfpu::LREG0, 0);
 }
@@ -83,7 +85,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 4; ++i) matmul_tiles(cb_x, cb_w8, xoff + k + i, i, 0);
                 cb_pop_front(cb_w8, 4);
             }
-            MATH((_llk_math_eltwise_unary_sfpu_params_(rescale, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(rescale<SCALE_BF16>, 0, VectorMode::RC_custom)));
             tile_regs_commit();
             cb_reserve_back(cb_out, 1);
             tile_regs_wait();
@@ -128,6 +130,9 @@ void kernel_main() {
         tile_regs_acquire();
 #ifndef NO_MM
         for (uint32_t k = 0; k < KT; ++k) matmul_tiles(cb_x, cb_dec, xoff + k, k, 0);
+#endif
+#ifdef SCALE4_BF16
+        MATH((_llk_math_eltwise_unary_sfpu_params_(rescale<SCALE4_BF16>, 0, VectorMode::RC_custom)));
 #endif
         tile_regs_commit();
         tile_regs_wait();

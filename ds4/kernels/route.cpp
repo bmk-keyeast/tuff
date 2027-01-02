@@ -12,10 +12,11 @@ inline uint32_t bf16(float f) {                      // round to nearest even
 }
 void kernel_main() {
     const uint32_t a_score = get_arg_val<uint32_t>(0), a_biased = get_arg_val<uint32_t>(1), a_idx = get_arg_val<uint32_t>(2), a_w = get_arg_val<uint32_t>(3);
+    constexpr uint16_t ONE = get_compile_time_arg_val(4);        // weight of the shared expert: 1, times W2's input shift
     const uint32_t scale_bits = get_arg_val<uint32_t>(4);
     constexpr uint32_t T = get_compile_time_arg_val(0), K = get_compile_time_arg_val(1), E = get_compile_time_arg_val(2), IDX_PAGE = get_compile_time_arg_val(3);
     constexpr uint32_t NT = E / 32, S = T * K;
-    constexpr auto t0 = TensorAccessorArgs<4>();
+    constexpr auto t0 = TensorAccessorArgs<5>();
     constexpr auto t1 = TensorAccessorArgs<t0.next_compile_time_args_offset()>();
     constexpr auto t2 = TensorAccessorArgs<t1.next_compile_time_args_offset()>();
     constexpr auto t3 = TensorAccessorArgs<t2.next_compile_time_args_offset()>();
@@ -70,7 +71,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l_w);
     for (uint32_t i = 0; i < 1024; ++i) w[i] = 0;
     for (uint32_t i = 0; i <= S; ++i) {
-        for (uint32_t t = 0; t < T; ++t) w[(t < 16 ? t : t + 16) * 16] = i < S ? wt[i][t] : 0x3F80;
+        for (uint32_t t = 0; t < T; ++t) w[(t < 16 ? t : t + 16) * 16] = i < S ? wt[i][t] : ONE;
         noc_async_write(l_w, sw.get_noc_addr(i), 2048);
         noc_async_writes_flushed();
     }

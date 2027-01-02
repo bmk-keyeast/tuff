@@ -21,7 +21,7 @@ same code can be captured in a trace later.
 import math
 import torch
 import ttnn
-from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, Route, WindowAttention
+from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, Route, WindowAttention, XS
 from hc_ops import HcMix, HcWide
 
 L1 = ttnn.L1_MEMORY_CONFIG
@@ -118,20 +118,21 @@ class Layer:
                 continue
             self.hc[s] = dict(fn3=tile(fn.t().reshape(HCNB, HC * D // HCNB, 24).unsqueeze(0), dev, ttnn.float32, DR),
                               consts=tile(_consts(scale, base), dev, ttnn.float32, DR))
-        self.attn_norm = _Norm(cfg, g("attn_norm.weight"), 10)
-        self.ffn_norm = _Norm(cfg, g("ffn_norm.weight"), 10)
+        self.sh = sh = 2.0 ** -XS if self.native else 1.0                        # what feeds an FP8 GEMV carries this factor: see NativeGemv, xs
+        self.attn_norm = _Norm(cfg, g("attn_norm.weight") * sh, 10)
+        self.ffn_norm = _Norm(cfg, g("ffn_norm.weight") * sh, 10)
         # --- attention
-        self.q_norm = _Norm(cfg, g("attn.q_norm.weight"), 10)
+        self.q_norm = _Norm(cfg, g("attn.q_norm.weight") * sh, 10)
         self.kv_norm = _Norm(cfg, g("attn.kv_norm.weight"), 8)
         if self.native:                       # the checkpoint's own FP8, multiplied as it is (S22)
             a = f"layers.{L}.attn."
-            self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"])       # same input: one op
-            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=tokens)     # writes [tokens * NH, HD]
+            self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"], xs=XS)       # same input: one op
+            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=tokens, xs=XS)     # writes [tokens * NH, HD]
             self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size,
-                                        far=4 if self.ratio else 0)           # + 512 rows of the compressed KV cache (S30)
+                                        far=4 if self.ratio else 0, ys=XS)           # + 512 rows of the compressed KV cache (S30)
             self.far = {}                     # compressed layers: cache=, idx= (device tensors owned by the source layers)
-            self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG)
-            self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight")
+            self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG, xs=XS, ys=XS)
+            self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight", xs=XS)
             if self.pf is not None:
                 self.enable_prefetch()
         else:
@@ -149,7 +150,7 @@ class Layer:
         self.J = tile(J, dev)
         self.win = ref_blk.attn.window_size
         # --- MoE
-        self.gate_w = tile(g("ffn.gate.weight").t(), dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
+        self.gate_w = tile(g("ffn.gate.weight").t() / sh, dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
         self.gate_bias = g("ffn.gate.bias")
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
@@ -200,9 +201,9 @@ class Layer:
 
     def make_moe_ops(self):
         dev, (c13, c2) = self.dev, self.scales
-        self.route_op = Route(dev, self.T, K, E, 1.5)
-        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13)
-        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1)
+        self.route_op = Route(dev, self.T, K, E, 1.5, xs=XS)
+        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13, xs=XS)
+        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS)
 
     def share_experts(self, other):
         """Use another Layer object's experts on the card (same layer, other number of tokens per step)."""

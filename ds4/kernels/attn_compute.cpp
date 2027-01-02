@@ -2,6 +2,7 @@
 // sync (8 tiles), so all logits of 16 heads stay in DEST from the first product to the last division.
 // NF > 0: NF far cores do the same over other rows (FAR: no sink, no new KV row, rows arrive row-major and are tilized here);
 // the hub then adds the NF + 1 partial results with their softmax weights (attn_softmax.h).
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
@@ -26,10 +27,17 @@ constexpr uint32_t NCOL = ST + (FARC ? 0 : 1);        // columns of the softmax 
 constexpr uint32_t cb_ms = 12, cb_msf = 13, cb_orf = 14, cb_rm = 15, cb_w = 18, cb_res = 19;
 #include "attn_softmax.h"
 // out[k] = in[k] @ R[k, k]: the rotation only has diagonal tiles; r0 = first tile of R or R^-1
+template <bool OUT = false>
 inline void rotate(uint32_t in, uint32_t out, uint32_t r0) {
     for (uint32_t k0 = 0; k0 < KT; k0 += 8) {
         tile_regs_acquire();
         for (uint32_t i = 0; i < 8; ++i) matmul_tiles(in, cb_r, k0 + i, k0 + i < KT - RT ? 0 : r0 + k0 + i - (KT - RT), i);
+#ifdef OUT_BITS
+        if constexpr (OUT) {                         // the output goes into an FP8 GEMV: see NativeGemv, xs
+            for (uint32_t i = 0; i < 8; ++i) mul_unary_tile(i, OUT_BITS);
+            matmul_init(in, cb_r, 0);                // the scalar op leaves the matmul's address modes changed
+        }
+#endif
         tile_regs_commit();
         cb_reserve_back(out, 8);
         tile_regs_wait();
@@ -148,7 +156,10 @@ void kernel_main() {
     reconfig_full_operand(cb_r, cb_y);
     pack_reconfig_data_format(cb_o);
     matmul_init(cb_y, cb_r, 0);
-    rotate(cb_y, cb_o, 1 + RT);
+#ifdef OUT_BITS
+    binop_with_scalar_tile_init();
+#endif
+    rotate<true>(cb_y, cb_o, 1 + RT);
     cb_pop_front(cb_y, KT); cb_pop_front(cb_s, 1);
 #endif
     cb_pop_front(cb_p, ST); cb_pop_front(cb_qr, KT); cb_pop_front(cb_r, 1 + 2 * RT);

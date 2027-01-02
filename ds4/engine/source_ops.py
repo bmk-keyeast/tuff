@@ -6,7 +6,7 @@ import ttnn
 from attn_ops import Indexer
 from hc_ops import L1, acc, _kern, _cb
 from layer import _Norm, tile
-from native_ops import Fp8Dense
+from native_ops import Fp8Dense, XS
 
 DR = ttnn.DRAM_MEMORY_CONFIG
 CORE = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
@@ -17,15 +17,15 @@ class Source:
         """cache [rows, 512] bf16 row-major, keys [rows, 128] bf16 tiles, both in DRAM: the shared tensors this layer appends to or reads."""
         dev = cfg.dev; self.cfg, self.dev, self.ratio, self.owns, self.cache, self.keys = cfg, dev, ratio, owns_kv, cache, keys
         a = f"layers.{L}.attn."; g = lambda n: ck.get(a + n)
-        self.wq = Fp8Dense(dev, ck, a + "indexer.wq_b.weight", heads=4)                                   # -> [32 heads, 128]
-        self.wp = tile((g("indexer.weights_proj.weight") / 64).t(), dev, mem=DR)                          # 1/64 = 128^-.5 32^-.5: exact in bf16
+        self.wq = Fp8Dense(dev, ck, a + "indexer.wq_b.weight", heads=4, xs=XS)                                   # -> [32 heads, 128]
+        self.wp = tile((g("indexer.weights_proj.weight") / 64 * 2 ** XS).t(), dev, mem=DR)                          # 1/64 = 128^-.5 32^-.5: exact in bf16
         self.idx = Indexer(dev, ratio)
         cs = torch.stack([freqs_cis.real, freqs_cis.imag], -1).flatten(1).float()
         self.table = ttnn.from_torch(cs.bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1 if len(cs) <= 4096 else DR)
         self.R = [tile(torch.eye(128), dev) for _ in range(2)]                                             # Rq, Rk: see src_rope.cpp
         if owns_kv:
             w = [g("compressor.wkv.weight")] + ([g("compressor.wgate.weight")] if ratio > 1 else [])
-            self.wc = tile(torch.cat(w).t(), dev, mem=DR); self.pc = cfg.gemv(5120, 512 * len(w), 1, 8)
+            self.wc = tile(torch.cat(w).t() * 2 ** XS, dev, mem=DR); self.pc = cfg.gemv(5120, 512 * len(w), 1, 8)
             self.wk = tile(g("indexer.wk.weight").t(), dev)
             self.n1, self.n2 = _Norm(cfg, g("compressor.norm.weight"), 8), _Norm(cfg, g("indexer.k_norm.weight"), 4)
             self.state = tile(torch.zeros(32, 1024), dev, ttnn.float32)                                    # kv | gate score of the token before
@@ -39,7 +39,7 @@ class Source:
         return ttnn.matmul(a, b, program_config=pc, memory_config=L1, compute_kernel_config=self.cfg.ck_hifi, dtype=dt)
 
     def __call__(self, x, qr, pos):
-        """x: attention input, qr: q_norm(x @ wq_a), pos: uint32 tensor. -> the 512 rows [1, 512] uint32"""
+        """x: attention input, qr: q_norm(x @ wq_a), both times 2^-XS as the layer's norms give them, pos: uint32 tensor. -> the 512 rows [1, 512] uint32"""
         self._op("src_rope.cpp", [self.ratio], [pos, self.table, self.R[0]], 256 + 4096, [pos, self.table, *self.R])
         if self.owns:
             c = self.mm(x, self.wc, self.pc, ttnn.float32)

@@ -61,6 +61,9 @@ def upload_fp4(dev, get_parts, n, chunk=16, cache=None):
     return ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
+XS = 16      # the native path feeds its GEMVs x * 2^-XS, see NativeGemv
+
+
 class NativeGemv:
     """y[slot] = x(or x[slot]) @ W[slot]^T over nk = n4 + n8 slots of a [n, k] matrix each: the first n4 slots are FP4 matrices
     picked by `idx` out of w4 (idx entries after the last used one may be 0xFFFF: skipped), the others are the FP8 matrices of
@@ -68,15 +71,19 @@ class NativeGemv:
       x     one input for all slots: [.., 32, k];   per_slot_x: [1, nk, 32, k]. bf16 tiles, interleaved L1
       y     [1, nk, 32, n] bf16 L1;   grouped: [1, 1, 32, nk * n];   heads = h: [tokens * n / (32 h), 32 h] per head rows
       grouped: slot g runs on grid row g, its x [g] is multicast along that row
-      zero_skipped: skipped slots get zero output (else their output is undefined)"""
+      zero_skipped: skipped slots get zero output (else their output is undefined)
+      xs, ys: x comes in as x * 2^-xs, y goes out as y * 2^-ys. With FP8 slots the sums run in DEST times 2^(112 - xs) / scale, and fp32
+      ends at 2^128: with xs = 0 every |y| above 2^16 * scale (16 for layer 0's wq_a) is clipped or infinite (S41, S42)."""
 
     def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, grouped=False, heads=0, tokens=1, zero_skipped=False,
-                 fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4):
+                 fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4, xs=0, ys=0):
         defines = [d if isinstance(d, tuple) else (d, "1") for d in defines]
         if n8:
-            e = 127 - 112 + round(math.log2(scale))                 # bf16 bits of scale * 2^-112 (native_gemv_compute.cpp)
+            e = 127 - 112 + round(math.log2(scale)) + xs - ys       # bf16 bits of scale * 2^(xs - ys - 112) (native_gemv_compute.cpp)
             assert 0 < e < 255 and 2.0 ** round(math.log2(scale)) == scale
             defines.append(("SCALE_BF16", str(e << 7)))
+        if n4 and xs != ys:
+            defines.append(("SCALE4_BF16", str((127 + xs - ys) << 7)))
         self.defines, self.inflight, self.n4, self.n8, self.heads, self.tokens, self.zero = defines, inflight, n4, n8, heads, tokens, zero_skipped
         nk = n4 + n8
         self.pre = None                                             # {(x, y): (L1 address, first page, pages)}: see Prefetch
@@ -186,7 +193,8 @@ class Prefetch:
 class Route:
     """Top-K routing of T token rows in one single-core RISC-V kernel (kernels/route.cpp)."""
 
-    def __init__(self, dev, tokens, k, n_experts, scale):
+    def __init__(self, dev, tokens, k, n_experts, scale, xs=0):
+        scale, self.one = scale * 2.0 ** -xs, (127 - xs) << 7          # the weights also carry W2's input shift
         self.dev, self.T, self.K, self.E, self.scale = dev, tokens, k, n_experts, scale
         self.nk = tokens * k + 1
         self.core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
@@ -204,7 +212,7 @@ class Route:
         cb = ttnn.CBDescriptor(total_size=size, core_ranges=self.core, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=size)])
         k = ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "route.cpp"), core_ranges=self.core,
-                                  compile_time_args=[self.T, self.K, self.E, page] + sum((acc(t) for t in io), []), runtime_args=rt,
+                                  compile_time_args=[self.T, self.K, self.E, page, self.one] + sum((acc(t) for t in io), []), runtime_args=rt,
                                   config=ttnn.ReaderConfigDescriptor())
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
         return idx, w
@@ -262,7 +270,7 @@ class WindowAttention:
     far = NF > 0: also `NF * 128` rows of the compressed KV cache per token, picked by an index list: NF more cores per 16 heads, each
     with its own part of the softmax, joined exactly on the first core (S30)."""
 
-    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8, far=0):
+    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8, far=0, ys=0):
         self.NF, self.FST = far, 4                                  # far parts, tile rows per part
         self.dev, self.T, self.H, self.KT, self.win, self.hg = dev, tokens, heads, dim // 32, window, heads // groups
         self.slots = (window + tokens - 1 + 31) // 32 * 32 if tokens > 1 else window
@@ -272,7 +280,7 @@ class WindowAttention:
         s = torch.full((heads, 32), -1e30); s[:, 0] = sink
         self.sink = ttnn.from_torch(s, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
         b = struct.unpack("<I", struct.pack("<f", scale))[0]
-        self.defines = [("SCALE_HI", str(b >> 16)), ("SCALE_LO", str(b & 0xFFFF))]
+        self.defines = [("SCALE_HI", str(b >> 16)), ("SCALE_LO", str(b & 0xFFFF))] + ([("OUT_BITS", str((127 - ys) << 23))] if ys else [])
         G = dev.compute_with_storage_grid_size()
         self.nb = heads // 16
         self.xy = [ttnn.CoreCoord(i % G.x, i // G.x) for i in range(tokens * self.nb * (1 + far))]      # hubs, then far cores

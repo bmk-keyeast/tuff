@@ -27,7 +27,7 @@
   "kv_rel": 0.005097547080367804,
   "other_rows_untouched": true
  },
- "kv_and_index_source_us": 162.4643000013748,
- "index_source_us": 77.3524166675088,
- "indexer_op_us": 47.30111666807109
+ "kv_and_index_source_us": 162.10359999983362,
+ "index_source_us": 76.73206666822807,
+ "indexer_op_us": 46.59483333474176
 }

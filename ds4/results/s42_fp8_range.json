@@ -1,0 +1,117 @@
+{
+ "attn.wq_a.weight": {
+  "xs 0, aim 1": {
+   "largest": 1.0016682147979736,
+   "rel": 0.0016856142319738865,
+   "infinite": 0
+  },
+  "xs 0, aim 300": {
+   "largest": 300.4989318847656,
+   "rel": Infinity,
+   "infinite": 1
+  },
+  "xs 16, aim 1": {
+   "largest": 1.0016682147979736,
+   "rel": 0.0016856142319738865,
+   "infinite": 0
+  },
+  "xs 16, aim 300": {
+   "largest": 300.4989318847656,
+   "rel": 0.001652488368563354,
+   "infinite": 0
+  },
+  "ordinary outputs bit-identical": true
+ },
+ "attn.wq_b.weight": {
+  "xs 0, aim 1": {
+   "largest": 0.9968077540397644,
+   "rel": 0.0015435623936355114,
+   "infinite": 0
+  },
+  "xs 0, aim 300": {
+   "largest": 299.0277099609375,
+   "rel": Infinity,
+   "infinite": 8
+  },
+  "xs 16, aim 1": {
+   "largest": 0.9968077540397644,
+   "rel": 0.0015435623936355114,
+   "infinite": 0
+  },
+  "xs 16, aim 300": {
+   "largest": 299.0277099609375,
+   "rel": 0.001833378686569631,
+   "infinite": 0
+  },
+  "ordinary outputs bit-identical": true
+ },
+ "attn.wo_b.weight": {
+  "xs 0, aim 1": {
+   "largest": 1.002190113067627,
+   "rel": 0.0018960810266435146,
+   "infinite": 0
+  },
+  "xs 0, aim 300": {
+   "largest": 300.6735534667969,
+   "rel": Infinity,
+   "infinite": 4
+  },
+  "xs 16, aim 1": {
+   "largest": 1.002190113067627,
+   "rel": 0.0018960810266435146,
+   "infinite": 0
+  },
+  "xs 16, aim 300": {
+   "largest": 300.6735534667969,
+   "rel": 0.0018600986804813147,
+   "infinite": 0
+  },
+  "ordinary outputs bit-identical": true
+ },
+ "ffn.shared_experts.w1.weight": {
+  "xs 0, aim 1": {
+   "largest": 1.0033750534057617,
+   "rel": 0.002551665296778083,
+   "infinite": 0
+  },
+  "xs 0, aim 300": {
+   "largest": 301.02484130859375,
+   "rel": Infinity,
+   "infinite": 2
+  },
+  "xs 16, aim 1": {
+   "largest": 1.0033750534057617,
+   "rel": 0.002551665296778083,
+   "infinite": 0
+  },
+  "xs 16, aim 300": {
+   "largest": 301.02484130859375,
+   "rel": 0.0027126669883728027,
+   "infinite": 0
+  },
+  "ordinary outputs bit-identical": true
+ },
+ "ffn.shared_experts.w2.weight": {
+  "xs 0, aim 1": {
+   "largest": 0.9992840886116028,
+   "rel": 0.0010328268399462104,
+   "infinite": 0
+  },
+  "xs 0, aim 300": {
+   "largest": 299.7885437011719,
+   "rel": Infinity,
+   "infinite": 3
+  },
+  "xs 16, aim 1": {
+   "largest": 0.9992840886116028,
+   "rel": 0.0010328268399462104,
+   "infinite": 0
+  },
+  "xs 16, aim 300": {
+   "largest": 299.7885437011719,
+   "rel": 0.0013262082356959581,
+   "infinite": 0
+  },
+  "ordinary outputs bit-identical": true
+ }
+}
