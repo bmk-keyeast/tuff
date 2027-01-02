@@ -8,7 +8,7 @@ Draft i+1 can be judged only when drafts 1..i equal the text (the main model has
 the text while still agreeing with the argmax are censored: a_i = P(draft i = argmax | drafts < i = text) is estimated
 from the chains still alive, and the expected accepted length is 1 + a1 + a1 a2 + ... (greedy decoding).
 
-    PYTHONPATH=<dir with tokenizers 0.22> python accept.py --len 320 [--resume]     state after each layer goes to DS4_TMP (default /mnt/data500/dsv41-accept)
+    PYTHONPATH=<dir with tokenizers 0.22> python accept.py --len 320     state after each layer (a restart goes on from it) is kept in DS4_TMP (default /mnt/data500/dsv41-accept)
 """
 import argparse, hashlib, http.client, json, os, sys, threading, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
