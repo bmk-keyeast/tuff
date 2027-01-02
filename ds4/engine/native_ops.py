@@ -64,6 +64,17 @@ def upload_fp4(dev, get_parts, n, chunk=16, cache=None):
 XS = 16      # the native path feeds its GEMVs x * 2^-XS, see NativeGemv
 
 
+def spread(pages, kb):
+    """FP8 pages (pack_fp8) for a NativeGemv with parts > 1: inside every 8 pages of a column the order is turned, so that parts that start 8 pages apart start on different DRAM banks."""
+    if kb % 8: return pages
+    n = len(pages) // kb; c, q = torch.meshgrid(torch.arange(n), torch.arange(kb), indexing="ij"); at = c * kb + ((q & ~7) | ((q + 3 * c + (q >> 3)) & 7)); out = torch.empty_like(pages); out[at.flatten()] = pages; return out
+
+
+def row_parts(dev, k, n):
+    """How many cores should share an output tile of an FP8 matrix with n rows (S65): as many as the grid has for it, up to 8."""
+    g = dev.compute_with_storage_grid_size(); return max(1, min(8, g.x * g.y // (n // 32), k // 128))
+
+
 class NativeGemv:
     """y[slot] = x(or x[slot]) @ W[slot]^T over nk = n4 + n8 slots of a [n, k] matrix each: the first n4 slots are FP4 matrices
     picked by `idx` out of w4 (idx entries after the last used one may be 0xFFFF: skipped), the others are the FP8 matrices of
@@ -76,7 +87,9 @@ class NativeGemv:
       ends at 2^128: with xs = 0 every |y| above 2^16 * scale (16 for layer 0's wq_a) is clipped or infinite (S41, S42)."""
 
     def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, grouped=False, heads=0, tokens=1, zero_skipped=False,
-                 fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4, xs=0, ys=0):
+                 fp32=True, fidelity=ttnn.MathFidelity.HiFi3, defines=(), inflight=4, xs=0, ys=0, parts=1, chunk=None):
+        """parts > 1 (S63): one FP8 matrix with few rows. That many cores share an output tile, each takes a part of the input and the first adds up; w8 must come from `spread`.
+        chunk: tiles of x per multicast (S65)."""
         defines = [d if isinstance(d, tuple) else (d, "1") for d in defines]
         if n8:
             e = 127 - 112 + round(math.log2(scale)) + xs - ys       # bf16 bits of scale * 2^(xs - ys - 112) (native_gemv_compute.cpp)
@@ -84,6 +97,10 @@ class NativeGemv:
             defines.append(("SCALE_BF16", str(e << 7)))
         if n4 and xs != ys:
             defines.append(("SCALE4_BF16", str((127 + xs - ys) << 7)))
+        self.parts = parts
+        chunk = chunk or (k // 32 if per_slot_x else max([c for c in range(8, 81 if parts > 1 else 33, 8) if k // 32 % c == 0], default=8)); defines.append(("XCH", str(chunk)))
+        if parts > 1:
+            g = dev.compute_with_storage_grid_size(); assert n4 == 0 and n8 == 1 and not grouped and n // 32 * parts <= g.x * g.y and parts <= k // 128 and fp32; defines.append(("PARTS", str(parts)))
         self.defines, self.inflight, self.n4, self.n8, self.heads, self.tokens, self.zero = defines, inflight, n4, n8, heads, tokens, zero_skipped
         nk = n4 + n8
         self.pre = None                                             # {(x, y): (L1 address, first page, pages)}: see Prefetch
@@ -129,25 +146,28 @@ class NativeGemv:
                     cb(3, ttnn.uint16, idx.buffer_aligned_page_size(), 1)]
         if w8 is not None:
             cbs.append(cb(7, ttnn.fp8_e4m3, 1024, 8 * infl))
+        if self.parts > 1:
+            cbs += [ttnn.CBDescriptor(total_size=2048 * n, core_ranges=self.cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=2048, tile=half)]) for i, n in ((10, self.parts - 1), (11, 1))]
         t4, ti, t8 = w4 or w8, idx or w8, w8 or w4                  # absent inputs: any valid buffer, never read
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        rr, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, u0, m, sender, rect, ndest, xb, i, nc in self.work:
             rr[c.x][c.y] = [x.buffer_address(), t4.buffer_address(), ti.buffer_address(), u0, m, 0 if sender else 255, *rect, t8.buffer_address(),
                             ndest, xb, i, nc, *pre.get((c.x, c.y), (0, 0, 0)), *self.vx]
-            rw[c.x][c.y] = [y.buffer_address(), i, nc]
+            rw[c.x][c.y] = [y.buffer_address(), i, nc] + ([rect[1], *self.vx] if self.parts > 1 else []); rc[c.x][c.y] = [i]
         cfg = ttnn.ComputeConfigDescriptor()
         cfg.math_fidelity = self.fid; cfg.fp32_dest_acc_en = self.fp32; cfg.math_approx_mode = True
+        if self.parts > 1: um = [ttnn.UnpackToDestMode.Default] * 64; um[10] = ttnn.UnpackToDestMode.UnpackToDestFp32; cfg.unpack_to_dest_mode = um
         kern = lambda f, ct, rt, c: ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=self.cores, compile_time_args=ct,
                                                           runtime_args=rt, defines=self.defines, config=c, compiler_include_paths=[KDIR])
         own = self.nx
         ks = [kern("native_gemv_reader.cpp", [KT, NT, KT, own, infl, rot_of(KT), max(1, own), n4, self.n8] + acc(x) + acc(t4) + acc(ti) + acc(t8),
                    rr, ttnn.ReaderConfigDescriptor()),
               kern("native_gemv_writer.cpp", [KT, NT, n4, self.heads, self.tokens, int(self.zero)] + acc(y), rw, ttnn.WriterConfigDescriptor()),
-              kern("native_gemv_compute.cpp", [KT, NT, KT, 4 if self.fp32 else 8, n4, own], ttnn.RuntimeArgs(), cfg)]
+              kern("native_gemv_compute.cpp", [KT, NT, KT, 4 if self.fp32 else 8, n4, own], rc if self.parts > 1 else ttnn.RuntimeArgs(), cfg)]
         io = [x] + [t for t in (w4, idx, w8) if t is not None] + [y]
         return ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, semaphores=[
-            ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(max(1, own))], cbs=cbs))
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(max(1, own) + (self.parts > 1))], cbs=cbs))
 
 
 class Prefetch:

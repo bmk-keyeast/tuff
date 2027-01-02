@@ -17,6 +17,26 @@ void kernel_main() {
     const volatile tt_l1_ptr uint32_t* plan = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(9));
     const uint32_t u0 = plan[0], nu = plan[1], used = plan[2];
     cb_pop_front(9, 1);
+#ifdef PARTS                                             // the partial sums of one output tile meet on the core of its part 0
+    if (nu) {
+        const uint32_t part = core % PARTS;
+        constexpr uint32_t PT = 2048;                    // 16 x 32 fp32
+        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        if (part) {
+            const uint32_t c0 = core - part, x = get_arg_val<uint32_t>(4 + c0 % GRID_X), y = get_arg_val<uint32_t>(3) + c0 / GRID_X;
+            cb_wait_front(11, 1);
+            noc_async_write(get_read_ptr(11), get_noc_addr(x, y, get_write_ptr(10) + (part - 1) * PT), PT);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(1)), 1);
+            noc_async_atomic_barrier();
+            cb_pop_front(11, 1);
+            return;
+        }
+        cb_reserve_back(10, PARTS - 1);
+        noc_semaphore_wait(sem, PARTS - 1); *sem = 0;
+        cb_push_back(10, PARTS - 1);
+    }
+#endif
     for (uint32_t u = 0; u < nu; ++u) {
         const uint32_t page = u0 + u < used * NT ? u0 + u : u0 + u + (S8 - used) * NT;
         if (page < S8 * NT) {

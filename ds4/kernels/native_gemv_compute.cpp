@@ -17,7 +17,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#ifdef ADD_BASE
+#if defined(ADD_BASE) || defined(PARTS)
 #include "api/compute/eltwise_binary_sfpu.h"
 #endif
 #include "fp4_lut.h"
@@ -69,7 +69,40 @@ void kernel_main() {
             if constexpr (OWNX > 0) { xoff = l % NX * KT; if (left) xn += KT; }
         }
     };
-    for (uint32_t u = 0; u < nu; ++u) {
+#ifdef PARTS
+    if (nu) {                                         // this core's part of the input for one output tile; part 0 adds the others' partial sums (fp32, CB 10), which they send from CB 11
+        const uint32_t part = get_arg_val<uint32_t>(0) % PARTS, k0 = part * (KT / 4) / PARTS * 4, k1 = (part + 1) * (KT / 4) / PARTS * 4;
+        matmul_init(cb_x, cb_w8, 1);
+        tile_regs_acquire();
+        for (uint32_t k = k0; k < k1; k += 4) {
+            cb_wait_front(cb_x, k + 4);
+            cb_wait_front(cb_w8, 4);
+            for (uint32_t i = 0; i < 4; ++i) matmul_tiles(cb_x, cb_w8, k + i, i, 0);
+            cb_pop_front(cb_w8, 4);
+        }
+        if (part == 0) {
+            cb_wait_front(10, PARTS - 1);
+            reconfig_full_operand_srca(10);
+            copy_init(10);
+            add_binary_tile_init();
+            for (uint32_t i = 0; i < PARTS - 1; ++i) { copy_tile(10, i, 1); add_binary_tile(0, 1, 0); }
+            MATH((_llk_math_eltwise_unary_sfpu_params_(rescale<SCALE_BF16>, 0, VectorMode::RC_custom)));
+        }
+        tile_regs_commit();
+        const uint32_t to = part ? 11 : cb_out;
+        if (part) { pack_reconfig_data_format(11); pack_init(11); }
+        cb_reserve_back(to, 1);
+        tile_regs_wait();
+        pack_tile(0, to);
+        tile_regs_release();
+        cb_push_back(to, 1);
+        if (part == 0) cb_pop_front(10, PARTS - 1);
+    }
+    const uint32_t units = 0;
+#else
+    const uint32_t units = nu;
+#endif
+    for (uint32_t u = 0; u < units; ++u) {
 #ifdef SCALE_BF16
         if (slot >= S8) {                            // FP8 slots come last: set up once
             if (!fp8_ready) {

@@ -1,0 +1,26 @@
+{
+ "wo_b 1/16, 8 cores per tile": {
+  "all": 34.46820626322733,
+  "no read of x": 30.95611875778559,
+  "no multicast of x": 21.376293739194807,
+  "neither": 17.682018733466975
+ },
+ "wo_b 1/16, 1 cores per tile": {
+  "all": 36.81853750094888,
+  "no read of x": 31.347943763648797,
+  "no multicast of x": 25.01266249055334,
+  "neither": 19.748012505260704
+ },
+ "w13 1/16, 8 cores per tile": {
+  "all": 23.449125001206994,
+  "no read of x": 20.994274996155582,
+  "no multicast of x": 15.297543745873556,
+  "neither": 12.908031249025953
+ },
+ "w2 1/16, 8 cores per tile": {
+  "all": 13.774724993709242,
+  "no read of x": 12.710900000456604,
+  "no multicast of x": 10.349199988013424,
+  "neither": 9.065643757821817
+ }
+}

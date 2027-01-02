@@ -16,7 +16,12 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0), NT = get_compile_time_arg_val(1), XT = get_compile_time_arg_val(2);
     constexpr uint32_t OWNX = get_compile_time_arg_val(3), INFLIGHT = get_compile_time_arg_val(4), ROT = get_compile_time_arg_val(5), NS = get_compile_time_arg_val(6);
     constexpr uint32_t S8 = get_compile_time_arg_val(7), N8 = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_x = 0, cb_w4 = 1, cb_hdr = 2, cb_idx = 3, cb_w8 = 7, HDR = 512, CH = 8, XB = 1024;
+    constexpr uint32_t cb_x = 0, cb_w4 = 1, cb_hdr = 2, cb_idx = 3, cb_w8 = 7, HDR = 512, XB = 1024;
+#ifdef XCH                                              // tiles of x per multicast
+    constexpr uint32_t CH = XCH;
+#else
+    constexpr uint32_t CH = 8;
+#endif
     constexpr auto ax = TensorAccessorArgs<9>();
     constexpr auto aw = TensorAccessorArgs<ax.next_compile_time_args_offset()>();
     constexpr auto ai = TensorAccessorArgs<aw.next_compile_time_args_offset()>();
@@ -62,11 +67,17 @@ void kernel_main() {
     invalidate_l1_cache();
     uint32_t used = 0;
     while (used < S8 && ids[used] != 0xFFFF) ++used;
+#ifdef PARTS                                             // one FP8 matrix with few output tiles (S63): core c multiplies part c % PARTS of the input for tile c / PARTS
+    const uint32_t part = core % PARTS;
+    u0 = core / PARTS; nu = core < NT * PARTS;
+    if (!nu) u0 = 0;
+#else
     if (ncores) {                                        // contiguous, equal runs over the used slots; the short ones first
         const uint32_t tot = (used + N8) * NT, q = tot / ncores, shorts = ncores - tot % ncores;
         nu = q + (core >= shorts);
         u0 = core * q + (core > shorts ? core - shorts : 0);
     }
+#endif
     for (uint32_t c = 8; c < 10; ++c) {                  // the plan, for the compute and the writer kernel
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(c));
         p[0] = u0; p[1] = nu; p[2] = used;
@@ -107,6 +118,30 @@ void kernel_main() {
             b += n;
         }
     };
+#ifdef PARTS
+    if (nu) {                                            // pages b0 .. b1 - 1 of the column, in blocks of 8 that start on different DRAM banks (native_ops.spread)
+        constexpr uint32_t KB = KT / 4;
+        const uint32_t b1 = (part + 1) * KB / PARTS;
+        for (uint32_t b = part * KB / PARTS; b < b1;) {
+            const uint32_t n = b1 - b < INFLIGHT ? b1 - b : INFLIGHT;
+            while (!cb_pages_reservable_at_back(cb_w8, 4 * n)) poll_x();
+            uint32_t wp = get_write_ptr(cb_w8);
+            const uint32_t we = get_local_cb_interface(cb_w8).fifo_limit, ws = get_local_cb_interface(cb_w8).fifo_size;
+            for (uint32_t i = 0; i < n; ++i, wp += 4096) {
+                if (wp >= we) wp -= ws;
+                const uint32_t q = b + i, at = KB % 8 ? q : (q & ~7u) | ((q + 3 * u0 + (q >> 3)) & 7);
+                noc_async_read(sw8.get_noc_addr(u0 * KB + at), wp, 4096);
+            }
+            noc_async_read_barrier();
+            for (uint32_t i = 0; i < n; ++i) cb_push_back(cb_w8, 4);
+            poll_x();
+            b += n;
+        }
+    }
+    const uint32_t left = 0;
+#else
+    const uint32_t left = nu;
+#endif
     uint32_t l = u0 / NT, col = u0 % NT, slot = phys(l), loaded = 0;
     const uint32_t tot = (used + N8) * NT, qq = ncores ? tot / ncores : 0, sh = ncores ? ncores - tot % ncores : 0;
     constexpr uint32_t GX = GRID_X;                      // logical grid width (the NoC x coordinates have a gap, the rows do not)
@@ -147,8 +182,8 @@ void kernel_main() {
         }
     }
     auto load_x = [&]() { if constexpr (OWNX) { arrived(l); cb_push_back(cb_x, KT); ++loaded; } };
-    if (nu) load_x();
-    for (uint32_t u = 0; u < nu; ++u) {
+    if (left) load_x();
+    for (uint32_t u = 0; u < left; ++u) {
 #ifdef W8_TP                                             // head_ops.py: block-float tiles, W8_TP of them to a page of W8_PB bytes
         if (slot >= S8) stream.template operator()<W8_TP, 1, W8_PB>(sw8, (slot - S8) * NT + col, cb_w8);
 #else
@@ -157,7 +192,7 @@ void kernel_main() {
         else if constexpr (S8 > 0) stream.template operator()<8, ROT, 4096, true>(sw, ids[slot] * NT + col, cb_w4);
         if (++col == NT) {
             col = 0; slot = phys(++l);
-            if (u + 1 < nu) load_x();
+            if (u + 1 < left) load_x();
         }
     }
     while (got < CHUNKS) poll_x();
