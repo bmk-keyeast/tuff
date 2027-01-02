@@ -19,4 +19,9 @@ if "parts" in sys.argv:
 for T in (1, 5, 8):
     h.T = T; X = tile(x, dev); h(X); t = time_trace(dev, lambda: h(X), iters=20) * 1e6; t4 = time_trace(dev, lambda: h.rank(X), iters=20) * 1e6
     res[f"T{T}"] = dict(us=t, rank_us=t4); print(f"{T} tokens: {t:.1f} us, of which the ranking {t4:.1f} us ({4040 * 160 * 576 / t4 / 1e3:.0f} GB/s)", flush=True)
+if "inflight" in sys.argv:
+    for f in (1, 2, 3, 4):
+        h.g.inflight = f; r = []
+        for T in (1, 5): h.T = T; r.append(time_trace(dev, lambda: h.rank(X), iters=20) * 1e6)
+        print(f"tokens: {f} pages in flight: ranking {r[0]:.1f} us (1), {r[1]:.1f} (5)")
 save("s45_head.json", res); ttnn.close_device(dev)

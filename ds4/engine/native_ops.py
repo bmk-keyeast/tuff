@@ -249,7 +249,7 @@ class GateRoute:
             rr[i][j], rw[i][j] = [self.w.buffer_address(), self.b.buffer_address(), c], [x.buffer_address(), c, v.x, v.y]
         rt[self.root.x][self.root.y] = [0, 0, idx.buffer_address(), w.buffer_address(), self.scale]
         kern = lambda f, cores, ct, rt, cfg, d=(): ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg, defines=list(d), compiler_include_paths=[KDIR])
-        cc = ttnn.ComputeConfigDescriptor(); cc.math_fidelity = ttnn.MathFidelity.HiFi3; cc.fp32_dest_acc_en = True; cc.math_approx_mode = False
+        cc = ttnn.ComputeConfigDescriptor(); cc.math_fidelity = ttnn.MathFidelity.HiFi4; cc.fp32_dest_acc_en = True; cc.math_approx_mode = False
         m = [ttnn.UnpackToDestMode.Default] * 64; m[2] = ttnn.UnpackToDestMode.UnpackToDestFp32; cc.unpack_to_dest_mode = m
         ks = [kern("gate_reader.cpp", self.workers, [self.KT, self.NE] + acc(self.w) + acc(self.b), rr, ttnn.ReaderConfigDescriptor()),
               kern("gate_writer.cpp", self.workers, [self.KT, T, K] + acc(x), rw, ttnn.WriterConfigDescriptor()), kern("gate_compute.cpp", self.workers, [self.KT], ttnn.RuntimeArgs(), cc),

@@ -153,6 +153,8 @@ class Layer:
         # --- MoE
         self.gate_w = tile(g("ffn.gate.weight").t() / sh, dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
         self.gate_bias = g("ffn.gate.bias")
+        if self.native:
+            self.gate_op = GateRoute(dev, self.gate_w, self.gate_bias, tokens, K, 1.5, xs=XS)
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
         self.shared_in_sparse = expert_fmt in (ttnn.bfloat8_b, "fp4")
@@ -203,9 +205,8 @@ class Layer:
     def make_moe_ops(self):
         dev, (c13, c2) = self.dev, self.scales
         self.act = Act(dev, 10.0)
-        self.gate_op = GateRoute(dev, self.gate_w, self.gate_bias, self.T, K, 1.5, xs=XS)
-        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13, xs=XS)
-        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS)
+        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13, xs=XS, inflight=2)      # fewer pages in flight: shorter DRAM queues (S49)
+        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS, inflight=2)
 
     def share_experts(self, other):
         """Use another Layer object's experts on the card (same layer, other number of tokens per step)."""
