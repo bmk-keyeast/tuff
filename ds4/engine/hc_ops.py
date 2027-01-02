@@ -135,3 +135,46 @@ class Act:
         ks = [_kern("act_reader.cpp", cores, [NT] + acc(h) + acc(wk), rr, ttnn.ReaderConfigDescriptor()), _kern("act_writer.cpp", cores, acc(y), rw, ttnn.WriterConfigDescriptor()),
               _kern("act_compute.cpp", cores, [NT, self.lim], rc, _cfg())]
         return ttnn.generic_op([h, wk, y], ttnn.ProgramDescriptor(kernels=ks, cbs=[cb(0, 16), cb(1, sl), _cb(2, ttnn.uint32, 512, sl, cores), cb(16, 4)], semaphores=[]))
+
+
+class Norm:
+    """RMS norms in one op (S50): out_s = y_s * w_s / sqrt(mean(y_s^2) + eps) per token row, for the segments y_s of y = PRE @ H (pre=True: what HcWide.pre and
+    three ttnn ops did) or of the input itself (q and kv out of one product: eight ttnn ops). Rows 0..15; 16..31 of the outputs are zero.
+    Workers: a rectangle of cols x rows cores; the root sits beside it."""
+
+    def __init__(self, dev, ws, tokens, pre=False, eps=1e-20, grid=(10, 8)):
+        self.dev, self.T, self.pre, C, R = dev, tokens, pre, ttnn.CoreCoord, ttnn.CoreRange
+        G = dev.compute_with_storage_grid_size(); gx, gy = grid; assert gx < G.x and gy <= G.y
+        self.nt = [w.numel() // 32 for w in ws]; tot, nw = sum(self.nt), gx * gy; per = -(-tot // nw); self.per = per
+        assert all(n % per == 0 for n in self.nt) and tot // per == nw, (self.nt, nw)            # every worker: `per` tiles of one segment
+        self.w = [ttnn.from_torch(w.float().view(1, -1).expand(32, -1), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG) for w in ws]
+        self.ng = max(-(-(n // per) // 32) for n in self.nt); self.root = C(gx, 0)
+        self.workers, self.rset = ttnn.CoreRangeSet({R(C(0, 0), C(gx - 1, gy - 1))}), ttnn.CoreRangeSet({R(self.root, self.root)})
+        self.all = ttnn.CoreRangeSet({R(C(0, 0), C(gx - 1, gy - 1)), R(self.root, self.root)})
+        mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(self.rset, [1, 1024 * self.ng * len(ws)], ttnn.ShardOrientation.ROW_MAJOR))
+        self.gather = ttnn.from_torch(torch.zeros(1, 1024 * self.ng * len(ws)), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mem)
+        self.cores = []                                                                          # core, segment, first tile inside it, row of the gather tiles
+        for i in range(nw):
+            t, s = i * per, 0
+            while t >= self.nt[s]: t -= self.nt[s]; s += 1
+            self.cores.append((C(i % gx, i // gx), s, t, t // per))
+        v = lambda c: dev.worker_core_from_logical_core(c); a, b, self.rn = v(C(0, 0)), v(C(gx - 1, gy - 1)), v(self.root); self.rect = [a.x, a.y, b.x, b.y]
+        self.eps = bits(eps)
+
+    def __call__(self, x, coef=None):
+        per, ns, nw = self.per, len(self.w), len(self.cores); coef = x if coef is None else coef; half = ttnn.TileDescriptor(16, 32, False); F, B = ttnn.float32, ttnn.bfloat16
+        ys = [ttnn.allocate_tensor_on_device(ttnn.Shape([32, 32 * n]), B, ttnn.TILE_LAYOUT, self.dev, L1) for n in self.nt]
+        h = lambda i, fmt, n, cores: ttnn.CBDescriptor(total_size=(1024 if fmt == B else 2048) * n, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=fmt, page_size=1024 if fmt == B else 2048, tile=half)])
+        W, A, R = self.workers, self.all, self.rset
+        cbs = [_cb(6, ttnn.uint32, 64 * ns, 1, A), h(0, B, 1, W), _cb(1, B, 2048, per, W) if self.pre else h(1, B, per, W), h(2, F, per, W), h(3, F, 1, W), _cb(4, B, 2048, 1, W), h(7, B, 1, W),
+               h(24, F, per, W), h(25, F, per, W), h(26, F, 1, W), h(16, B, 2, W), h(8, B, 1, R), _cb(9, F, 4096, self.ng * ns, R), h(10, F, ns, R)]
+        rr, rw, rc, ro, rp = (ttnn.RuntimeArgs() for _ in range(5)); off = [sum(self.nt[:s]) for s in range(ns)]; ga = self.gather.buffer_address()
+        for c, s, t, g in self.cores:
+            tile, r = divmod(g, 32); dst = ga + (s * self.ng + tile) * 4096 + (2048 if r >= 16 else 0) + (r & 15) * 64
+            rr[c.x][c.y] = [x.buffer_address(), coef.buffer_address(), self.w[s].buffer_address(), off[s] + t, t, per, s]
+            rw[c.x][c.y] = [ys[s].buffer_address(), t, per, dst, self.rn.x, self.rn.y]; rc[c.x][c.y] = [per]
+        ro[self.root.x][self.root.y] = [ga, *self.rect]; rp[self.root.x][self.root.y] = sum(([bits(1 / (32 * n)), self.eps] for n in self.nt), [])
+        ks = [_kern("norm_reader.cpp", W, [int(self.pre), self.T] + acc(x) + acc(coef) + acc(self.w[0]), rr, ttnn.ReaderConfigDescriptor()), _kern("norm_writer.cpp", W, [self.T] + acc(ys[0]), rw, ttnn.WriterConfigDescriptor()),
+              _kern("norm_compute.cpp", W, [int(self.pre)], rc, _cfg(to_dest=(2, 3, 24))), _kern("norm_root.cpp", R, [nw, self.ng, ns, self.T], ro, ttnn.ReaderConfigDescriptor()), _kern("norm_root_compute.cpp", R, [self.ng, ns], rp, _cfg())]
+        ttnn.generic_op([x] + ([coef] if self.pre else []) + self.w + [self.gather] + ys, ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=A, initial_value=0) for i in (0, 1)]))
+        return ys if ns > 1 else ys[0]

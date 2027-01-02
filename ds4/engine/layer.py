@@ -22,7 +22,7 @@ import math
 import torch
 import ttnn
 from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, GateRoute, WindowAttention, XS
-from hc_ops import Act, HcMix, HcWide
+from hc_ops import Act, HcMix, HcWide, Norm
 
 L1 = ttnn.L1_MEMORY_CONFIG
 DR = ttnn.DRAM_MEMORY_CONFIG
@@ -119,11 +119,13 @@ class Layer:
             self.hc[s] = dict(fn3=tile(fn.t().reshape(HCNB, HC * D // HCNB, 24).unsqueeze(0), dev, ttnn.float32, DR),
                               consts=tile(_consts(scale, base), dev, ttnn.float32, DR))
         self.sh = sh = 2.0 ** -XS if self.native else 1.0                        # what feeds an FP8 GEMV carries this factor: see NativeGemv, xs
-        self.attn_norm = _Norm(cfg, g("attn_norm.weight") * sh, 10)
-        self.ffn_norm = _Norm(cfg, g("ffn_norm.weight") * sh, 10)
+        if self.native:                       # the norms (S50): one op each, the first two with hc_pre inside, the last for q and kv together
+            self.pre_norm = {n: Norm(dev, [g(f"{n}_norm.weight") * sh], tokens, pre=True) for n in ("attn", "ffn")}
+            self.qkv_norm = Norm(dev, [g("attn.q_norm.weight") * sh, g("attn.kv_norm.weight")], tokens, grid=(8, 7))
+        else:
+            self.attn_norm, self.ffn_norm = _Norm(cfg, g("attn_norm.weight"), 10), _Norm(cfg, g("ffn_norm.weight"), 10)
+            self.q_norm, self.kv_norm = _Norm(cfg, g("attn.q_norm.weight"), 10), _Norm(cfg, g("attn.kv_norm.weight"), 8)
         # --- attention
-        self.q_norm = _Norm(cfg, g("attn.q_norm.weight") * sh, 10)
-        self.kv_norm = _Norm(cfg, g("attn.kv_norm.weight"), 8)
         if self.native:                       # the checkpoint's own FP8, multiplied as it is (S22)
             a = f"layers.{L}.attn."
             self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"], xs=XS)       # same input: one op
@@ -360,10 +362,8 @@ class Layer:
             self.hc["ffn"](H, [self.pf.kernel(self.wq_b, HcMix.BUSY, 0, self.pf.HCW)])
 
     def attention_native(self, x):
-        qkv = self.wqkv(x)
-        qr = self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm)
+        qr, kv = self.qkv_norm(self.wqkv(x))
         q = self.wq_b(qr)
-        kv = self.rms(ttnn.slice(qkv, (0, QR), (32, QR + HD)), self.kv_norm)
         if self.source is not None:           # an index source picks the rows for itself and the layers after it (they share `far`)
             self.far["idx"] = self.source(x, qr, self.pos_t)
         return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t, self.carry("wo_b"), **self.far)))
@@ -499,9 +499,9 @@ class Layer:
         """The same with the fused ops. pre: tile 0 = PRE (bf16), i.e. the previous HcMix output or a [32, 32] tile."""
         if pre.dtype != ttnn.bfloat16:
             pre = ttnn.typecast(pre, ttnn.bfloat16)
-        for s, norm, sub in (("attn", self.attn_norm, self.attention), ("ffn", self.ffn_norm, self.moe)):
+        for s, sub in (("attn", self.attention), ("ffn", self.moe)):
             coef = self.hc[s](H, self.carry(s))
-            x = self.rms(self.hcw.pre(H, pre), norm); X = sub(x, slots=True) if s == "ffn" else sub(x)
+            x = self.pre_norm[s](H, pre); X = sub(x, slots=True) if s == "ffn" else sub(x)
             H, pre = self.hcw.post(X, H, coef), coef
         return H, pre
 

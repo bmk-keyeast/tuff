@@ -1,7 +1,7 @@
 {
- "layer, 15 experts": 1331.7968666645659,
- "layer, 12 experts": 1193.3667333323683,
- "layer, 9 experts": 1053.6239333305275,
- "layer, 6 experts": 912.3078333307907,
- "main_proj": 178.38960000062798
+ "layer, 15 experts": 1210.0767000144212,
+ "layer, 12 experts": 1086.40410001802,
+ "layer, 9 experts": 954.3183999994653,
+ "layer, 6 experts": 825.4706333294356,
+ "main_proj": 178.17996000303538
 }

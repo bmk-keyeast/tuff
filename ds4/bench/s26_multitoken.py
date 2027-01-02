@@ -27,7 +27,7 @@ for T in [int(a) for a in sys.argv[1:] if a.isdigit()] or (1, 2, 3, 4, 6):
             worst = min(worst, pcc(out[4 * t:4 * t + 4], steps[p0 + t]["h_out"][0, 0].float()))
         want = set(sum((steps[p0 + t]["experts"].long().tolist() for t in range(T)), [])); wrong += len(want ^ set(used.tolist()))
     lay.set_pos(p0); t = time_trace(dev, lambda: lay.forward(H, PRE), iters=30) * 1e6
-    x = lay.rms(lay.hcw.pre(H, PRE), lay.attn_norm); ta = time_trace(dev, lambda: lay.attention(x), iters=30) * 1e6; tm = time_trace(dev, lambda: lay.moe(x), iters=30) * 1e6
+    x = lay.pre_norm["attn"](H, PRE); ta = time_trace(dev, lambda: lay.attention(x), iters=30) * 1e6; tm = time_trace(dev, lambda: lay.moe(x), iters=30) * 1e6
     res[f"T{T}"] = dict(us=t, attention_us=ta, moe_us=tm, per_token_us=t / T, worst_pcc=worst, wrong_experts=wrong, experts_read_last=slots[-1], experts_read_mean=sum(slots) / len(slots))
     print(f"T={T}: {t:7.1f} us ({t / T:6.1f}/token)  attention {ta:6.1f}  moe {tm:6.1f}  distinct experts {slots} of {6 * T}   worst PCC {worst:.5f}, wrong experts {wrong}", flush=True)
     if base is None: base = lay
