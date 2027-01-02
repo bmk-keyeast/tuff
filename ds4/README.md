@@ -2,7 +2,8 @@
 
 Measurements and an engine for the decode step of **DeepSeek-V4.1-Flash-1214** on a single **p150a** card. The weights
 stay in the checkpoint's own formats (FP4 experts, FP8 dense, bf16 head) and are multiplied as they are. The full model
-(~510 GB) does not fit on one card (32 GB): every kind of layer has been run and timed on the card, the model as a whole has not.
+(~510 GB) does not fit on one card (32 GB), but the experts a short text uses do: **all 40 layers and the head run on one card, on real tokens**
+([The whole model on one card](#the-whole-model-on-one-card)).
 
 All times were measured **on the card by trace replay** (`begin_trace_capture` / `execute_trace`): no PCIe traffic and no
 Python dispatch inside the timed region. Numbers marked *estimate* are calculated from measured parts.
@@ -16,7 +17,8 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 | Window layer (layer 0, real weights) | **0.76 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
 | Compressed-attention layer (38 of 40), 512 picked rows | **0.82 ms**; layers 2 → 3 chained with their own experts match the reference (error 0.4–0.6 %) |
 | Output head, same token as the full bf16 head | **1.01 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
-| One token through all parts (*estimate*: sum of measured parts) | 35.5 ms, if about 16 cards held the weights and moving data between them were free |
+| **Whole model, one token (measured)**, its experts on the card | **35.6 ms** = 28.1 tokens/s, 38.5 ms = 26 tokens/s with the host's part; the sum of the separately measured parts says 35.5 |
+| Whole model against DeepSeek's `model.py` | 12 of 12 next tokens the same as the checkpoint as it is meant to run; every layer on its own within 0.35 % (worst 0.93 %) |
 | Weights on the card per layer | experts 576 B per tile instead of 1088 (**1.89× more experts per GB**), dense 1024 instead of 1088 |
 | Weight exactness | FP4: bit-exact. FP8: 122–161 dB (0–0.04 % of the values, the smallest ones, lose their last bits) |
 | Error of a weight product | 0.17 %, down from 0.8–1.9 % with bfp8 copies |
@@ -143,10 +145,9 @@ Measured in this round and dropped:
 
 ## Red-team review
 
-1. **The parts have not run as one model.** The longest chain is layers 2 and 3 (S44): a source layer and the layer that reads its cache and row
-   list, each with its own experts, in one trace over 4 positions. All 8 expert sets match the reference, relative error 0.004–0.006. That chain
-   takes 1849 µs, 3 % more than the sum of its separately timed parts, so the 35.5 ms (a sum) is probably a little low. It also leaves out
-   card-to-card transfers and the host's lookups in the two 100 GB engram tables.
+1. **The whole model has run on short texts only**: 12 tokens against the reference, positions below 20. The longer contexts are tested per layer (ring wrap,
+   512 picked rows out of many, one trace for 40 positions), not through all 40 layers. One card holds the experts of about 12 tokens of a text, so the speed
+   above needs about 16 cards to last; transfers between cards, and the host's lookups in the two 100 GB engram tables, are not in it.
 2. **Expert flips.** With HiFi3, 1 of 12 steps picks a different 6th expert (329 instead of 38). The two scores are 10.2037 and
    10.2030 on the card. Three of the 12 steps have such a tie (gap below 0.001, `bench/s28_ties.py`). An earlier run with
    *less* precise arithmetic matched 12 of 12, which was luck. The two CPU references, with and without FP8 activations,
@@ -168,9 +169,35 @@ Measured in this round and dropped:
 11. **A kernel of this project probably froze the whole PC once**: a multicast whose only receiver was its sender. The header warns about it. The kernel
     that replaced it never does that.
 
+## The whole model on one card
+
+`engine/card_model.py` holds everything but the routed experts all the time: 40 layers, two engram lookups, the compressed KV caches with their indexers, the
+final norm and the head (9 GB). The experts live in a pool of about 1210 slots (`engine/expert_pool.py`). The routing kernel looks up each expert's slot; if
+the expert is not there, it says so, the host loads it in place of the one unused for the longest time, and only that layer runs again.
+
+Measured with the first 12 tokens of a Korean text (`bench/s53_model.py`), which use 1201 experts:
+
+| | |
+|---|---|
+| Next token | 12 of 12 as DeepSeek's `model.py` with its activation quantization (`aq`), 11 of 12 as the same code without it (`ideal`). Those two disagree on that token too |
+| Each layer on the reference's input | error 0.35 % (median), 0.93 % at worst where the experts agree |
+| Experts that differ there | in 6 of 480 cases, always one of six, always a tie: the two scores are at most 0.0006 apart |
+| Free run, error after 40 layers | 0.7–8 %. It grows in steps, where such a tie falls the other way; `aq` differs from `ideal` by 0.9–11 % in the same place |
+| Experts that differ in the free run | 54 of 480; between `aq` and `ideal` it is 120 of 480 |
+| Time per token on the card | 35.6 ms, 40 layer traces and the head in a row, every expert already there |
+| With the host's part (inputs, token, experts picked) | 38.5 ms, 38.3–38.8 over the 12 tokens |
+
+`generate.py` lets the card continue a text by itself (greedy). Prompt `대한민국의 수도는` ("The capital of South Korea is"); the card wrote the rest:
+
+> 대한민국의 수도는 **서울특별시이다. 대한민국 헌법**    ("... is Seoul Special City. The Constitution of South Korea")
+
+That took 1406 expert loads and 196 replacements over 18 steps, 10–29 s for each new token, nearly all of it reading experts from a hard disk.
+
+A text whose experts are all there runs at card speed. A new one does not: each token brings 40–240 experts the card has not seen, 19 MB each, at the speed of the disk.
+
 ## What is left
 
-1. A longer chain: as many real layers as fit on the card, fed with real tokens, with engram and head.
+1. Speculative decoding in the whole-model engine: 2–5 tokens per step, draft layers and draft head are measured alone, not connected.
 2. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
 3. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
 4. What is not weight streaming is now about 120 µs of a layer's 763. Further fusing has little left to win.
@@ -197,6 +224,9 @@ python ds4/bench/s26_multitoken.py                                              
 python ds4/bench/s32_compressed_layer.py                                        # compressed layer (s37 sources, s41 engram, s43 head)
 python ds4/bench/s40_speculation.py                                             # speed-up estimate from the measured parts
 python ds4/accept.py --len 320                                                  # draft acceptance, whole model on the CPU
+python ds4/ref_text.py "korean prose" 16                                         # CPU reference of all 40 layers for the first tokens of a text
+python ds4/bench/s53_model.py "korean prose" 12                                 # the whole model on the card against it (FORCE=1: layer by layer)
+python ds4/generate.py "대한민국의 수도는" 12                                     # the card continues a text
 python ds4/docs/make_charts.py                                                  # these charts
 ```
 

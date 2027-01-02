@@ -139,10 +139,15 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S50 norms | `bench/s50_norm.py` | one op for hc_pre + norm (23 → 17 µs) and for both q and kv (28 → 16), errors halved or better |
 | S51 draft head | `bench/s51_draft_head.py` | five drafts 2475 → 1365 µs with a bfp4 head and a bfp8 Markov matrix; 87 % the same drafts as exact heads, ≤ 0.5 % fewer tokens per step |
 | | | After S45–S51: layer 0 837 → 763 µs, 4 tokens 1504 → 1345, compressed layer 887 → 815, chain of S44 1989 → 1849 |
+| S52 expert pool | `bench/s52_pool.py` | 8 of 8 experts reach their slots unchanged, also after an eviction; routing through the expert → slot table gives the same slots, experts and weights, 8 of 8 |
+| S53 whole model | `bench/s53_model.py` | 40 layers, engram, head on one card, 12 tokens of a Korean text, 1201 experts: 12 of 12 next tokens as the reference with activation quantization; 35.6 ms per token on the card, 38.5 with the host's part (the sum of the parts was 35.5) |
+| S54 ties | `bench/s54_ties.py` | every layer on the reference's input: error 0.35 %, at most 0.93 %; other experts in 6 of 480 cases, scores ≤ 0.0006 apart. So the steps in the free run's error are ties, not a fault of a layer |
+| Generation | `generate.py` | `대한민국의 수도는` → `서울특별시이다. 대한민국 헌법`, the card alone, greedy, 196 experts replaced on the way; 10–29 s per new token from the hard disk |
 | Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent
 section; the softmax inside the comb coefficients needs its `+eps` (1e-6 entries grow to 1e-2); never edit a kernel source while
 another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`); never multicast to the sender alone (the whole PC
 froze during the first run of such a kernel): one receiver gets a plain write. On NoC 1 (writer kernels) a multicast rectangle runs from its high corner
-to its low one. NoC writes need source and destination equal mod 16. Keep one tile shape per unpacker, or reconfigure it in full.
+to its low one. NoC writes need source and destination equal mod 16. Keep one tile shape per unpacker, or reconfigure it in full. `ttnn.from_torch` hangs on a row-major tensor that is mapped from a file:
+clone it. A small interleaved L1 tensor costs a page on every core, so scratch buffers that exist once per layer fill the SRAM long before their size does.

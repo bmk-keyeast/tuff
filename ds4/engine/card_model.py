@@ -27,7 +27,7 @@ class Model:
         self.dev, self.ck, self.args = dev, ck, args; cfg = self.cfg = Cfg(dev); self.n = n = layers or args.n_layers; t0 = time.time()
         rm = lambda t, mem=L1: ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mem)
         self.H = [tile(torch.zeros(32, D), dev) for _ in range(2)]; self.PRE = [tile(torch.zeros(1, 3, 32, 32), dev) for _ in range(2)]
-        self.pos_t = rm(torch.zeros(1, 8, dtype=torch.int32)); self.pool = ExpertPool(dev, ck, n, slots); self.embed = ck.raw("embed.weight"); self.nk = args.n_activated_experts + 1
+        self.pos_t = rm(torch.zeros(1, 8, dtype=torch.int32)); self.pool = ExpertPool(dev, ck, n, slots); self.embed = ck.raw("embed.weight").clone(); self.nk = args.n_activated_experts + 1
         self.pick = [ttnn.from_torch(torch.zeros(1, 1, 1, 2 * self.nk, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1) for _ in range(n)]
         self.lay, self.src, self.eng, self.rows, far = [], {}, {}, {}, None; kept = {}
         def share(o, a, key):                                     # scratch buffers and equal tables exist once for all layers (small tensors in L1 cost a page on every core)
@@ -53,6 +53,9 @@ class Model:
             self.lay.append(l)
             if L % 8 == 7: log(f"  {L + 1} layers on the card, {time.time() - t0:.0f} s")
         self.norm = Norm(dev, [ck.raw("norm.weight").float()], 1, pre=True); share(self.norm, "gather", sum(self.norm.nt)); self.head = Head(cfg, ck.raw("head.weight")) if head else None
+        raw = lambda w: ttnn.from_torch(torch.zeros(32, w).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)
+        self.raw = {"h": raw(D), **{L: raw(6144) for L in self.rows}}; self._h, self._r = torch.zeros(32, D).bfloat16(), torch.zeros(32, 6144).bfloat16()
+        p = torch.zeros(1, 3, 32, 32); p[0, 0, 0, 0] = 1; self.pre0 = tile(p, dev)
         self.zero = tile(torch.zeros(32, 1024), dev, ttnn.float32); self.zring = ttnn.clone(self.lay[0].ring); self.tid = {}; log(f"  weights loaded in {time.time() - t0:.0f} s")
 
     # what one trace holds
@@ -62,10 +65,13 @@ class Model:
         h, pre = self.lay[L].forward(h, pre); ttnn.copy(h, self.H[1 - L % 2]); ttnn.copy(pre, self.PRE[1 - L % 2])
 
     def _commit(self):
+        for k, dst in (("h", self.H[0]), *self.rows.items()): ttnn.copy(ttnn.to_layout(self.raw[k], ttnn.TILE_LAYOUT, memory_config=L1), dst)
+        ttnn.copy(self.pre0, self.PRE[0])
         for s in self.src.values():
             if s.next is not None: ttnn.copy(s.next, s.state)
 
     def _head(self):
+        self.all = ttnn.concat(self.pick, dim=2)                        # [1, 1, n, 2 nk]: what every layer picked, in one read
         self.x = self.norm(self.H[self.n % 2], self.PRE[self.n % 2])
         return self.head(self.x) if self.head else None
 
@@ -93,12 +99,11 @@ class Model:
         return [int(e) for e in ttnn.to_torch(self.pick[L]).flatten()[self.nk:2 * self.nk - 1]]
 
     def put(self, token, pos, rows):
-        """A step's input. rows {engram layer: [6144] table rows of this token}"""
-        to = lambda t, dst, dt=ttnn.bfloat16, lay=ttnn.TILE_LAYOUT: ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=dt, layout=lay), dst)
-        x = torch.zeros(32, D); x[:4] = self.embed[token].float(); to(x, self.H[0]); p = torch.zeros(1, 3, 32, 32); p[0, 0, 0, 0] = 1; to(p, self.PRE[0])
-        to(torch.full((1, 8), pos, dtype=torch.int32), self.pos_t, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        """A step's input. rows {engram layer: [6144] table rows of this token}. Row-major: the `commit` trace turns it into tiles on the card (4 ms on the host)"""
+        to = lambda t, dst, dt=ttnn.bfloat16: ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT), dst)
+        self._h[:4] = self.embed[token]; to(self._h, self.raw["h"]); to(torch.full((1, 8), pos, dtype=torch.int32), self.pos_t, ttnn.uint32)
         for L, r in rows.items():
-            if L in self.rows: v = torch.zeros(32, 6144); v[0] = r * 2.0 ** -XS; to(v, self.rows[L])
+            if L in self.rows: self._r[0] = r * 2.0 ** -XS; to(self._r, self.raw[L])
 
     def step(self, token, pos, rows, each=None, before=None):
         """Layer by layer, loading what is missing. before(L), each(L): called before and after every layer. -> token (or None without a head)"""
@@ -117,7 +122,7 @@ class Model:
         """All traces in a row; the experts are checked at the end. -> (token, layers that missed one: then the token is wrong, and step() repeats it)"""
         self.put(token, pos, rows); self._run("commit")
         for L in range(self.n): self._run(L)
-        t = self.finish(); self.experts = [self.picked(L) for L in range(self.n)]
+        t = self.finish(); self.experts = ttnn.to_torch(self.all)[0, 0, :, self.nk:2 * self.nk - 1].tolist()
         return t, [L for L, e in enumerate(self.experts) if self.pool.missing(L, e)]
 
     def finish(self):
