@@ -117,33 +117,29 @@ finish(ax, "alternatives.png", "ttnn alternatives measured on this card (first r
 
 # 4b. what one token costs beyond layer 0: every part of the model that has been timed on the card ------------------------------------
 s32, s36, s37 = load("s32_compressed_layer.json")["layer_us"], load("s36_head.json"), load("s37_source_layer.json")
-parts = [("window layer (0, 1)", LAYER), ("compressed-attention layer (2-39)", s32), ("  + index source (8 of them)", s37["index_source_us"]),
-         ("  + KV and index source (4 of those)", s37["kv_and_index_source_us"]), ("output head, bf16 as in the checkpoint", s36["head bf16, block 2, HiFi2"]["us"]),
-         ("output head, bfp8 copy (not lossless)", s36["head bfp8, block 4, HiFi2"]["us"])]
-fig, ax = plt.subplots(figsize=(8, 2.8))
-for i, (n, v) in enumerate(parts):
-    y = len(parts) - 1 - i; ax.barh(y, v, height=0.6, color=GRAY if "copy" in n else BLUE); ax.text(v + 30, y, f"{v:,.0f} us", va="center", fontsize=9, color=TEXT)
-ax.set_yticks(range(len(parts))); ax.set_yticklabels([n for n, _ in parts][::-1], fontsize=8.5); ax.set_xlim(0, 3200); ax.set_xlabel("us per token on the card, trace replay")
-finish(ax, "model_parts.png", "The other parts of the model, measured")
+s41, s43 = load("s41_engram.json"), load("s43_head.json")
+parts = [("window layer (0, 1)", LAYER, BLUE), ("compressed-attention layer (2-39)", s32, BLUE), ("  + index source (8 of them)", s37["index_source_us"], BLUE),
+         ("  + KV and index source (4 of those)", s37["kv_and_index_source_us"], BLUE), ("  + engram lookup (layers 1, 14)", s41["layer 14"]["us"], BLUE),
+         ("output head, bf16 read in full + argmax", s36["head bf16, block 2, HiFi2"]["us"] + s36["argmax of 1 row"]["us"], GRAY),
+         ("output head, 4-bit shortlist + exact bf16 rows", s43["T1"]["us"], BLUE)]
+fig, ax = plt.subplots(figsize=(8, 3.1))
+for i, (n, v, c) in enumerate(parts):
+    y = len(parts) - 1 - i; ax.barh(y, v, height=0.6, color=c); ax.text(v + 30, y, f"{v:,.0f} us", va="center", fontsize=9, color=TEXT)
+ax.set_yticks(range(len(parts))); ax.set_yticklabels([q[0] for q in parts][::-1], fontsize=8.5); ax.set_xlim(0, 3200); ax.set_xlabel("us per token on the card, trace replay")
+finish(ax, "model_parts.png", "Every part of the model, measured (grey: replaced)")
 
-# 5. several tokens per step: measured cost, and what the draft head's measured acceptance makes of it -----------------------
-m = load("s26_multitoken.json"); ks = [1, 2, 3, 4, 5, 6]; cost = [m[f"T{k}"]["us"] for k in ks]
-acc = load("accept_dspark.json") if os.path.exists(os.path.join(RES, "accept_dspark.json")) else None
-fig, axs = plt.subplots(1, 2 if acc else 1, figsize=(9 if acc else 5, 3.1)); ax = axs[0] if acc else axs
-ax.bar(ks, cost, width=0.6, color=BLUE)
+# 5. several tokens per step: measured cost, and the speed-up with the draft head's measured acceptance ---------------------------
+m, c = load("s26_multitoken.json"), load("s39_multitoken_compressed.json"); ks = [1, 2, 3, 4, 5]; sp = load("s40_speculation.json")
+fig, axs = plt.subplots(1, 2, figsize=(9.4, 3.3)); ax = axs[0]
+cost = [c[f"T{k}"]["us"] for k in ks]; ax.bar(ks, cost, width=0.6, color=BLUE)
 for k, v in zip(ks, cost):
     ax.text(k, v + 30, f"{v:,.0f}", ha="center", fontsize=8, color=TEXT)
-ax.set_xlabel("tokens in the step"); ax.set_ylabel("us per layer"); ax.set_ylim(0, 2300); ax.set_xticks(ks)
-ax.set_title("One step over several tokens (measured)", loc="left", fontsize=10, fontweight="bold")
-ax.grid(axis="y", color=GRID); ax.set_axisbelow(True)
-if acc:
-    ax = axs[1]; rows = [(k, v) for k, v in acc.items() if k != "all"]
-    names = [k for k, _ in rows]; hues = dict(zip(names, (BLUE, ORANGE, AQUA, TEXT2)))
-    for k, v in rows:
-        t = [c / n for c, n in zip(cost, v["tokens_per_step"])]
-        ax.plot(ks, t, color=hues[k], linewidth=2, marker="o", markersize=6, label=k)
-    ax.set_xlabel("tokens in the step (1 + drafts verified)"); ax.set_ylabel("us per layer and emitted token"); ax.set_xticks(ks); ax.set_ylim(0, 1000)
-    ax.set_title("with the draft head's measured acceptance", loc="left", fontsize=10, fontweight="bold")
-    ax.grid(axis="y", color=GRID); ax.set_axisbelow(True); ax.legend(frameon=False, fontsize=8, loc="lower left")
+ax.set_xlabel("tokens in the step"); ax.set_ylabel("us per compressed layer"); ax.set_ylim(0, 1850); ax.set_xticks(ks)
+ax.set_title("One step over several tokens (measured)", loc="left", fontsize=10, fontweight="bold"); ax.grid(axis="y", color=GRID); ax.set_axisbelow(True)
+ax = axs[1]
+for (k, dy), col in zip({"code (python)": 0, "english (markdown)": 0.02, "english prose": 0.03, "korean prose": -0.03}.items(), (BLUE, ORANGE, AQUA, TEXT2)):
+    v = sp[f"{k} | draft"]["speedup"]; ax.plot(range(5), v, color=col, linewidth=2, marker="o", markersize=6); ax.text(4.12, v[-1] + dy, k, fontsize=8, color=TEXT, va="center")
+ax.axhline(1, color=GRAY, linewidth=1); ax.set_xlim(-0.2, 5.6); ax.set_ylim(0.9, 2.1); ax.set_xticks(range(5)); ax.set_xlabel("drafts verified per step"); ax.set_ylabel("speed-up over plain decoding")
+ax.set_title("Speed-up with DSpark drafts (estimate from measured parts)", loc="left", fontsize=10, fontweight="bold"); ax.grid(axis="y", color=GRID); ax.set_axisbelow(True)
 fig.tight_layout(); fig.savefig(os.path.join(HERE, "multitoken.png")); plt.close(fig)
 print("charts written to", HERE)

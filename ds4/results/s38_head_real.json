@@ -1,0 +1,18 @@
+{
+ "bfp4": {
+  "tokens": 1257,
+  "top1_same": 0.9657915830612183,
+  "worst_rank": 3,
+  "rank_p99": 1,
+  "worst_logit_deficit": 0.625,
+  "median_gap_when_wrong": 0.1344280242919922
+ },
+ "bfp8": {
+  "tokens": 1257,
+  "top1_same": 0.9992044568061829,
+  "worst_rank": 1,
+  "rank_p99": 0,
+  "worst_logit_deficit": 0.0625,
+  "median_gap_when_wrong": 0.007056236267089844
+ }
+}

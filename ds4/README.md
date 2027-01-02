@@ -1,8 +1,8 @@
 # ds4: DeepSeek-V4.1-Flash-1214 decode on one Tenstorrent Blackhole p150a
 
-Measurements and an engine for one decode layer of **DeepSeek-V4.1-Flash-1214** on a single **p150a** card. The weights
-stay in the checkpoint's own formats (FP4 experts, FP8 dense) and are multiplied as they are. The full model (~510 GB)
-does not fit on one card (32 GB), so nothing here claims a whole-model tokens/s.
+Measurements and an engine for the decode step of **DeepSeek-V4.1-Flash-1214** on a single **p150a** card. The weights
+stay in the checkpoint's own formats (FP4 experts, FP8 dense, bf16 head) and are multiplied as they are. The full model
+(~510 GB) does not fit on one card (32 GB): every kind of layer has been run and timed on the card, the model as a whole has not.
 
 All times were measured **on the card by trace replay** (`begin_trace_capture` / `execute_trace`): no PCIe traffic and no
 Python dispatch inside the timed region. Numbers marked *estimate* are calculated from measured parts.
@@ -13,13 +13,19 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 
 | | |
 |---|---|
-| One decode layer (layer 0, window attention, real weights) | **0.88 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
+| Window layer (layer 0, real weights) | **0.84 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
+| Compressed-attention layer (38 of 40), 512 picked rows | **0.88 ms** |
+| Output head, same token as the full bf16 head | **1.46 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
+| One token through all parts (*estimate*: sum of measured parts) | 38.8 ms, if about 16 cards held the weights and moving data between them were free |
 | Weights on the card per layer | experts 576 B per tile instead of 1088 (**1.89× more experts per GB**), dense 1024 instead of 1088 |
 | Weight exactness | FP4: bit-exact. FP8: 122–161 dB (0–0.04 % of the values, the smallest ones, lose their last bits) |
 | Error of a weight product | 0.17 %, down from 0.8–1.9 % with bfp8 copies |
 | Against DeepSeek's `model.py` on the CPU, 12 consecutive steps | relative error 0.004–0.008 when the experts agree; 11 of 12 steps pick the same 6 experts, the other is a tie (below) |
-| 2 / 4 / 6 tokens in one step | 1.16 / 1.56 / 2.01 ms per layer |
+| 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 1.12 / 1.30 / 1.41 / 1.61 ms |
+| Speculative decoding with the checkpoint's draft head (*estimate* from measured parts) | **1.46×** on average; code 1.97×, English prose 1.26×, Korean 1.20× |
 | One trace for every position | yes: the position is a device tensor (checked over 40 consecutive positions) |
+
+![model parts](docs/model_parts.png)
 
 ![native formats](docs/native_formats.png)
 
@@ -39,6 +45,9 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 - **FP8 (e4m3).** The unpacker reads it, but ttnn 0.85 refuses it as a matmul input.
   - It enters the multiplier with a 5-bit exponent while x has an 8-bit one, so every product comes out times exactly
     2^112. One SFPU multiply per output tile removes that, together with the matrix's scale.
+  - That factor leaves little room below fp32's limit: an output above 2^16 × the matrix's scale (16 for layer 0's `wq_a`) came out
+    clipped or infinite. All inputs of FP8 products therefore carry 2^-16, folded into the norms, the router weights and the previous op's
+    scale. Ordinary results are bit-identical, large ones are now right (S42), cost 3 µs per layer.
   - The checkpoint's per-block scales are at most 2^4 apart within a matrix, so one scale per matrix is enough.
 - **Why low precision formats are exact here.** In its fastest mode the multiplier uses 5 significant bits of a weight.
   FP4 has 2 and e4m3 has 4, so they fit; bfp8 has 7 and is cut. That is where the bfp8 path's larger error came from.
@@ -55,6 +64,11 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 | `HcMix`: hyper-connection mixes, sigmoids, 20 Sinkhorn iterations inside SFPU registers | 33 | 26 µs | 149 µs |
 | `HcWide`: `hc_pre`, `hc_post` | 40 | 9 / 10 µs | 22 / 34 µs |
 | `WindowAttention`: rope, KV ring, mask, softmax with sink, inverse rope | 4 per token | 35 µs | ~85 µs |
+| the same + 512 rows of the compressed KV cache | 20 per token | 62 µs | |
+| `Indexer`: scores over all compressed keys, exact top 512 | 110 | 46 µs (4K keys), 177 µs (131K) | |
+| `Source`: compressor, index keys, cache append, index query | | 162 µs (4 layers), 77 µs (4 more) | |
+| `Engram`: n-gram memory of layers 1 and 14 | | 520 µs, 330 of it a 157 MB product | |
+| `Head`: 4-bit shortlist, exact bf16 rows of the best 32 | 110 | 1456 µs | 2873 µs |
 
 - `WindowAttention` builds the rope rotation and the window mask from a position tensor on the card.
 - The KV ring has more slots than the window (160) when a step holds several tokens. A draft then never overwrites a row that an
@@ -64,23 +78,26 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 ## The five ideas of the last round, measured
 
-1. **Several tokens per step (speculative decoding): the step cost is measured, the acceptance is still running.**
-   2 tokens cost 1.31× one token, 4 cost 1.76×, 6 cost 2.27×. Attention does not grow (343 → 352 µs); all of the growth is expert reads.
-   - Correction: the checkpoint's draft head is not "one layer per draft token" as written here before. It is **DSpark**: 3 small
-     layers (128 experts, top-3) that draft 5 tokens in one pass.
+1. **Several tokens per step (speculative decoding): worth it, 1.46× on average.** The checkpoint's draft head is **DSpark**: 3 small layers
+   (128 experts, top-3) that draft 5 tokens in one pass.
+   - *Step cost* (measured): a compressed layer takes 1.26 / 1.46 / 1.59 / 1.81× one token's time for 2 / 3 / 4 / 5 tokens.
+   - *Acceptance* (measured with the whole model on the CPU, 4 texts × 320 tokens, greedy): the first draft is right 72 % of the time, and
+     later ones 71–84 % once all before them were. A step with 3 drafts yields 2.63 tokens (code 3.38, English prose 2.27, Korean 2.16).
+   - *Draft cost*: about 6.2 ms per pass (one layer 0.9–1.3 ms, measured; the rest from measured parts), 16 % of a plain step.
+   - Three drafts are best on average. Code gains from four or more, Korean only from two.
 
    ![multi-token](docs/multitoken.png)
-2. **Fused custom kernels: done, −440 µs per layer** (1322 → 885). It is the biggest win of this round.
+2. **Fused custom kernels: done, −440 µs per layer** (1322 → 885). It is the biggest win of these rounds.
 3. **SRAM: weak as a store, useful as a prefetch buffer.**
-   - *Resident weights* (interleaved pages): 0.4–0.9 µs saved per MB (wq_b: 32 µs for 42 MB), and 75 MB no longer fits next to the
-     op buffers.
-   - *Prefetch* (S29): while the HC and attention ops run on a few cores, the idle cores copy the next dense matrix's first pages into
-     their own L1. Layer 881 → **860 µs**, identical output, ~0.25 MB per core. Pages in the reading core's own L1 save ~1.8 µs per MB.
-     It only works once the host op's own small tensors (HC matrix, rope table) are in L1 too: otherwise their DRAM reads
-     queue behind the prefetch and everything gained is lost. Measured in `bench/s29_prefetch.py`, not yet wired into `Layer`.
-   - *Expert cache* (*estimate*): an expert is 20 MB, so at most ~6 of the ~1500 experts on a card fit. Neighbouring tokens share only 1–2 of 6.
+   - *Resident weights* (interleaved pages): 0.4–0.9 µs saved per MB, and 75 MB no longer fits next to the op buffers.
+   - *Prefetch* (S29, **in the engine**): while the HC and attention ops run on a few cores, the idle cores copy the next dense matrix's first
+     pages into their own L1. Layer 885 → **861 µs**, identical output. It only works once the host op's own small tensors are in L1
+     too: otherwise their DRAM reads queue behind the prefetch and everything gained is lost.
+   - *Expert cache* (S33, hit rates from the real routes of 38 layers, no kernel built): 6 experts per layer (120 MB) would hit 40 %, 24 would
+     hit 65 %. Neighbouring tokens share 2.4 of 6 experts (this README used to say 1–2). 120 MB is the whole SRAM, so it could only help a card that
+     holds a single layer.
 4. **FP4 direct decode: a capacity *and* a speed win.** The previous README called it a capacity lever only. That was wrong:
-   six experts take 358 µs instead of 521.
+   six experts take 330 µs instead of 521.
 5. **Device-side positions: done, free.** One trace serves every position.
 
 ### Measured and rejected
@@ -110,11 +127,16 @@ Measured in this round and dropped:
 - **Several senders for the x multicast** (3–12 instead of 1): slower, 127 → 152–163 µs for W2.
 - **A sliding window of DRAM reads** with transaction ids instead of batches of 4 pages: no gain (131 → 136 µs).
 - **Rotating the pages over the DRAM banks**: no gain beyond noise.
+- **Reading the head in bf16**: 2.81 ms for 1.32 GB. A bfp8 copy takes 1.59 ms but names another token in 1 of 1257 cases, a bfp4 copy in 3.4 %.
+  The shortlist keeps the bf16 answer: the true winner was never below rank 4 of the bfp4 copy, and 32 candidates are rescored.
+- **Every core reading its own x for W2** (the engine until this round): 134 µs for 6 experts. One core per expert now multicasts it: 114 µs.
+- **ttnn's own matmul config for `weights_proj`**: 119 µs, 16 with an explicit one.
 
 ## Red-team review
 
-1. **Only window-attention layers are built (layers 0–1 of 40).** 38 layers use compressed attention and will cost more.
-   **No whole-model number may be extrapolated from layer 0.**
+1. **The parts have not run as one model.** Compressed layer 3 was checked against the reference up to its attention output (0.4 %); its timing uses
+   layer 0's experts. Source layers, engram and head were checked one by one. The 38.8 ms is a sum, without card-to-card transfers and without the
+   host's lookups in the two 100 GB engram tables.
 2. **Expert flips.** With HiFi3, 1 of 12 steps picks a different 6th expert (329 instead of 38). The two scores are 10.2037 and
    10.2030 on the card. Three of the 12 steps have such a tie (gap below 0.001, `bench/s28_ties.py`). An earlier run with
    *less* precise arithmetic matched 12 of 12, which was luck. The two CPU references, with and without FP8 activations,
@@ -124,15 +146,24 @@ Measured in this round and dropped:
 4. **"Lossless" has one footnote**: the FP8 scale change above. Scaling per output column would shrink it further; not done.
 5. **The multi-token step was checked on one stretch of 12 tokens.** Its cost depends on how many experts neighbouring tokens
    share: 10–11 distinct ones for 2 tokens, 23–26 for 6.
-6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 885 µs is 72 % of that bandwidth, so the next
+6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 837 µs is 76 % of that bandwidth, so the next
    gains are in bytes (fewer bits) or tokens per read, not in op count.
+7. **The overflow above was in the engine for two rounds.** The 12 test steps contain no large activation, so they could not show it; real engram
+   rows did. Twelve good steps are not proof for a whole model.
+8. **The acceptance rates come from 1257 tokens of four texts**, late drafts from as few as 9 samples in one text. The speed-up assumes greedy decoding.
+9. **The indexer's FP4 activation quantization is not emulated.** 2–3 of 512 picked rows differ from the reference, all within 0.07 % of the score
+   range of the cut.
+10. **The head's shortlist is proven by test, not by bound**: the 8 best of the copy are certain to be in it, and rank 4 was the worst seen.
+11. **A kernel of this project probably froze the whole PC once**: a multicast whose only receiver was its sender. The header warns about it. The kernel
+    that replaced it never does that.
 
 ## What is left
 
-1. The compressed-attention layers (38 of 40).
-2. More tokens per expert read: batch several requests, so that each expert read serves more tokens.
-3. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
-4. W2 (160 µs, 320 GB/s) is the op furthest from the DRAM limit.
+1. One traced run of a compressed layer with its own experts, then a chain of layers, against the reference.
+2. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
+3. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
+4. The bfp4 head copy runs at 290 GB/s in ttnn. The FP4 kernel's 440 would bring the head to about 1 ms (*estimate*).
+5. Compressed attention for 6 tokens at once: needs 120 cores as built, 110 exist.
 
 ## Device and software (measured)
 
@@ -152,6 +183,8 @@ python ds4/ref.py --layers 0 --prefill 120 --steps 12 [--no-actquant]           
 python ds4/engine/test_steps.py ds4/results/ref_L0_p120_s12_noaq.pt fp4         # 12 steps, native formats (bfp8: the ttnn path)
 python ds4/bench/s8_layer_time.py 0 fp4                                         # layer time by trace replay
 python ds4/bench/s26_multitoken.py                                              # 1-6 tokens per step
+python ds4/bench/s32_compressed_layer.py                                        # compressed layer (s37 sources, s41 engram, s43 head)
+python ds4/bench/s40_speculation.py                                             # speed-up estimate from the measured parts
 python ds4/accept.py --len 320                                                  # draft acceptance, whole model on the CPU
 python ds4/docs/make_charts.py                                                  # these charts
 ```

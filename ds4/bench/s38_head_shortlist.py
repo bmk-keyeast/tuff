@@ -18,16 +18,16 @@ tile = lambda t, dt=ttnn.bfloat16, mem=L1: ttnn.from_torch(t, dtype=dt, layout=t
 head = lambda x, w, bw, f: ttnn.matmul(x, w, program_config=pc(bw), memory_config=L1, compute_kernel_config=ck(f), dtype=ttnn.bfloat16)
 hid = torch.cat([hid, torch.zeros(-len(hid) % 32, D)]) if len(hid) % 32 else hid; n = len(hid)
 if real:                                                                # exact winner and runner-up in fp32
-    top = torch.cat([(hid[i:i + 64] @ W.float()).topk(2, -1).values for i in range(0, 0)]) if False else None
     Wf = W.float(); ex = torch.cat([hid[i:i + 128] @ Wf for i in range(0, n, 128)]); win = ex.argmax(-1); del Wf
-for fmt, nm in ((ttnn.bfloat4_b, "bfp4"), (ttnn.bfloat8_b, "bfp8")) + (() if real else ()):
+    am = torch.load(os.path.join(os.environ.get("DS4_TMP", "/mnt/data500/dsv41-accept"), "hidden_argmax.pt")); N = len(am); print("CPU winners agree with the acceptance pass:", int((win[:N] == am).sum()), "of", N, flush=True)
+for fmt, nm in ((ttnn.bfloat4_b, "bfp4"), (ttnn.bfloat8_b, "bfp8")):
     w = tile(W, fmt, DR)
     if real:
         rank, miss = [], []
         for i in range(0, n, 32):
             lg = ttnn.to_torch(head(tile(hid[i:i + 32]), w, 4, F.HiFi2)).float(); own = lg.gather(1, win[i:i + 32, None]); rank.append((lg > own).sum(-1)); miss.append(lg.amax(-1) - own[:, 0])
-        rank = torch.cat(rank); miss = torch.cat(miss); gap = ex.topk(2, -1).values; gap = gap[:, 0] - gap[:, 1]
-        res[nm] = dict(tokens=n, top1_same=float((rank == 0).float().mean()), worst_rank=int(rank.max()), rank_p99=int(rank.float().quantile(0.99)), worst_logit_deficit=float(miss.max()), median_gap_when_wrong=float(gap[rank > 0].median()) if (rank > 0).any() else None)
+        rank = torch.cat(rank)[:N]; miss = torch.cat(miss)[:N]; gap = ex[:N].topk(2, -1).values; gap = gap[:, 0] - gap[:, 1]
+        res[nm] = dict(tokens=N, top1_same=float((rank == 0).float().mean()), worst_rank=int(rank.max()), rank_p99=int(rank.float().quantile(0.99)), worst_logit_deficit=float(miss.max()), median_gap_when_wrong=float(gap[rank > 0].median()) if (rank > 0).any() else None)
         print(nm, res[nm], flush=True)
     else:
         X = tile(torch.cat([hid[:6], torch.zeros(26, D)]))

@@ -117,8 +117,22 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S27 SRAM | `bench/s27_sram.py` | 0.4–0.9 µs saved per MB; 75 MB does not fit: dropped |
 | S28 ties | `bench/s28_ties.py` | gap between 6th and 7th expert < 0.001 in 3 of 12 steps |
 | S29 SRAM prefetch | `bench/s29_prefetch.py` | wq_b 32 + 32 pages per idle core during the two HC ops, wo_b 32 during attention: layer 881 → 860 µs, bit-identical; 3 µs to launch each prefetch; host ops' small DRAM tensors must move to L1 first |
-| Draft acceptance | `accept.py` | the checkpoint's draft head is DSpark (3 small layers, 5 tokens per pass), not one layer per draft |
+| S30 compressed attention | `bench/s30_sparse_attention.py` | window + 512 picked rows 62 µs (1 token), 71 (2), 86 (4); error 1e-3 |
+| S31 indexer | `bench/s31_indexer.py` | exact top 512 by distributed counting: 26 / 46 / 75 / 177 µs for 300 / 4K / 32K / 131K keys |
+| S32 compressed layer | `bench/s32_compressed_layer.py` | layer 3, real weights: attention 0.40 % from the reference; whole layer 908 → 885 µs (layer 0's experts, timing only) |
+| S33 expert cache | `bench/s33_expert_cache.py` | host only, routes of 38 layers: LRU of 6 / 12 / 24 / 48 experts per layer hits 40 / 53 / 65 / 77 %; 2–6 consecutive tokens need 9.6–20.2 experts |
+| S34 W2's input | `bench/s34_w2.py` | each core read its own x: 28 of 134 µs. One core per expert multicasts it to that expert's cores: 114 µs, bit-exact |
+| S35 draft layer | `bench/s35_draft_layer.py` | mtp.0 in the engine, 5 tokens: 912 / 1054 / 1193 / 1332 µs for 6 / 9 / 12 / 15 distinct experts; main_proj 178 µs |
+| S36 output head | `bench/s36_head.py` | bf16 (1.32 GB) 2811 µs, bfp8 1589 µs, argmax 62 µs, markov head 175 µs |
+| S37 source layers | `bench/s37_source_layer.py` | compressor + keys + query + top 512: 162 µs, without the KV part 77 µs; cache rows 0.4–0.7 % from the reference |
+| S38, S43 head shortlist | `bench/s38_head_shortlist.py`, `s43_head.py` | bfp4 copy ranks, bf16 rows of 32 candidates decide: 1456 µs, same token as the full head for 1257 of 1257 real states |
+| S39 multi-token, compressed | `bench/s39_multitoken_compressed.py` | 887 / 1120 / 1296 / 1409 / 1607 µs for 1–5 tokens with realistic expert counts |
+| S40 speculation | `bench/s40_speculation.py` | estimate from measured parts: 1.46× with 3 drafts (code 1.97×, English prose 1.26×, Korean 1.20×) |
+| S41 engram | `bench/s41_engram.py` | 520 µs, 0.2–0.3 % from the reference formula with real rows; its first run exposed S42 |
+| S42 FP8 range | `bench/s42_fp8_range.py` | outputs above 2^16 × scale overflowed fp32 (16 for wq_a); inputs now carry 2^-16, ordinary outputs bit-identical |
+| Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent
 section; the softmax inside the comb coefficients needs its `+eps` (1e-6 entries grow to 1e-2); never edit a kernel source while
-another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`).
+another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`); never multicast to the sender alone (the whole PC
+froze during the first run of such a kernel): one receiver gets a plain write.
