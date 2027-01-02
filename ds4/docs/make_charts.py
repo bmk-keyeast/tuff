@@ -37,7 +37,8 @@ steps = [("first draft (S8)", 3809, GRAY), ("ttnn ops, tuned (S9-S19), bfp8 weig
          ("experts in their own FP4, decoded in the multiply (S21)", 1440, BLUE),
          ("dense weights in their own FP8, shared expert in the same op (S22)", 1322, BLUE),
          ("fused routing, hyper-connection and attention ops (S23-S25)", 885, BLUE),
-         ("SRAM prefetch of the next dense weights (S29)", 861, BLUE), ("each expert's second input multicast to its cores (S34)", LAYER, BLUE)]
+         ("SRAM prefetch of the next dense weights (S29)", 861, BLUE), ("each expert's second input multicast to its cores (S34)", 837, BLUE),
+         ("gate, activation, sums and norms fused; 2 pages in flight (S48-S50)", LAYER, BLUE)]
 fig, ax = plt.subplots(figsize=(8, 3.6))
 ys = list(range(len(steps)))[::-1]
 for y, (lab, v, c) in zip(ys, steps):
@@ -116,7 +117,7 @@ finish(ax, "alternatives.png", "ttnn alternatives measured on this card (first r
        "Rejected for accuracy even when faster: bf16 gate op (wrong experts), fewer Sinkhorn iterations (not converged).")
 
 # 4b. what one token costs beyond layer 0: every part of the model that has been timed on the card ------------------------------------
-s32, s36, s37 = load("s32_compressed_layer.json")["layer_us"], load("s36_head.json"), load("s37_source_layer.json")
+s32, s36, s37 = load("s39_multitoken_compressed.json")["T1"]["us"], load("s36_head.json"), load("s37_source_layer.json")
 s41, s43 = load("s41_engram.json"), load("s45_head.json")
 parts = [("window layer (0, 1)", LAYER, BLUE), ("compressed-attention layer (2-39)", s32, BLUE), ("  + index source (8 of them)", s37["index_source_us"], BLUE),
          ("  + KV and index source (4 of those)", s37["kv_and_index_source_us"], BLUE), ("  + engram lookup (layers 1, 14)", s41["layer 14"]["us"], BLUE),
@@ -139,7 +140,7 @@ ax.set_title("One step over several tokens (measured)", loc="left", fontsize=10,
 ax = axs[1]
 for (k, dy), col in zip({"code (python)": 0, "english (markdown)": 0.02, "english prose": 0.03, "korean prose": -0.03}.items(), (BLUE, ORANGE, AQUA, TEXT2)):
     v = sp[f"{k} | draft"]["speedup"]; ax.plot(range(5), v, color=col, linewidth=2, marker="o", markersize=6); ax.text(4.12, v[-1] + dy, k, fontsize=8, color=TEXT, va="center")
-ax.axhline(1, color=GRAY, linewidth=1); ax.set_xlim(-0.2, 5.6); ax.set_ylim(0.9, 2.1); ax.set_xticks(range(5)); ax.set_xlabel("drafts verified per step"); ax.set_ylabel("speed-up over plain decoding")
+ax.axhline(1, color=GRAY, linewidth=1); ax.set_xlim(-0.2, 5.6); ax.set_ylim(0.9, 2.3); ax.set_xticks(range(5)); ax.set_xlabel("drafts verified per step"); ax.set_ylabel("speed-up over plain decoding")
 ax.set_title("Speed-up with DSpark drafts (estimate from measured parts)", loc="left", fontsize=10, fontweight="bold"); ax.grid(axis="y", color=GRID); ax.set_axisbelow(True)
 fig.tight_layout(); fig.savefig(os.path.join(HERE, "multitoken.png")); plt.close(fig)
 print("charts written to", HERE)

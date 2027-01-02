@@ -325,7 +325,7 @@ def dspark(M, args, ck, seqs, main):
                 conf.append(torch.sigmoid(torch.cat([x[:, i], e], -1) @ proj.t()).squeeze(-1))
                 cur = (lg[:, i] + e @ mh.t()).argmax(-1); dr.append(cur)
         out[k] = dict(ps=ps, drafts=torch.stack(dr, 1), conf=torch.stack(conf, 1))
-        states[k] = last.norm(x).float().clone()
+        states[k] = dict(x=last.norm(x).float().clone(), first=ids[ps + 1].clone())
     torch.save(states, os.path.join(TMP, "draft_states.pt"))                     # what the head reads, for S47
     return out
 

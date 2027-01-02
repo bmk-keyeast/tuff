@@ -127,13 +127,22 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S37 source layers | `bench/s37_source_layer.py` | compressor + keys + query + top 512: 162 µs, without the KV part 77 µs; cache rows 0.4–0.7 % from the reference |
 | S38, S43 head shortlist | `bench/s38_head_shortlist.py`, `s43_head.py` | bfp4 copy ranks, bf16 rows of 32 candidates decide: 1456 µs, same token as the full head for 1257 of 1257 real states |
 | S39 multi-token, compressed | `bench/s39_multitoken_compressed.py` | 887 / 1120 / 1296 / 1409 / 1607 µs for 1–5 tokens with realistic expert counts |
-| S40 speculation | `bench/s40_speculation.py` | estimate from measured parts: 1.46× with 3 drafts (code 1.97×, English prose 1.26×, Korean 1.20×) |
+| S40 speculation | `bench/s40_speculation.py` | estimate from measured parts, after S51: 1.53× with 3 drafts, 1.67× when the confidence decides (code 2.20×, English prose 1.36×, Korean 1.38×) |
 | S41 engram | `bench/s41_engram.py` | 520 µs, 0.2–0.3 % from the reference formula with real rows; its first run exposed S42 |
 | S42 FP8 range | `bench/s42_fp8_range.py` | outputs above 2^16 × scale overflowed fp32 (16 for wq_a); inputs now carry 2^-16, ordinary outputs bit-identical |
 | S44 chain | `bench/s44_chain.py` | layers 2 → 3 with their own experts in one trace, 4 positions: same experts 8 of 8, error 0.004–0.012, appended cache row 0.005; 1989 µs |
+| S45 head kernel | `bench/s43_head.py` | the bfp4 copy through the native GEMV, best tokens picked while it streams, 256 candidates: 1456 → 1007 µs, 5 tokens 1565 → 1042; 1257 of 1257 tokens right |
+| S46 engram, several tokens | `bench/s41_engram.py` | 522 µs for 1–8 tokens: the matrix is read once |
+| S47 op profile | `bench/s47_native_ops.py` | 43 dispatches in a layer; the small ones between the products cost ~200 µs |
+| S48 small ops fused | `bench/s48_fused_small.py` | gate + routing 47 → 32 µs, activation 42 → 16, expert sum + hc_post 22 → 12; for 5 tokens 82 → 50, 83 → 31, 39 → 24 |
+| S49 pages in flight | `bench/s49_inflight.py` | 2 instead of 4 for the experts: W13 253 → 240 µs, with 18 experts 628 → 586 and W2 328 → 304. Dense matrices keep 4 |
+| S50 norms | `bench/s50_norm.py` | one op for hc_pre + norm (23 → 17 µs) and for both q and kv (28 → 16), errors halved or better |
+| S51 draft head | `bench/s51_draft_head.py` | five drafts 2475 → 1365 µs with a bfp4 head and a bfp8 Markov matrix; 87 % the same drafts as exact heads, ≤ 0.5 % fewer tokens per step |
+| | | After S45–S51: layer 0 837 → 763 µs, 4 tokens 1504 → 1345, compressed layer 887 → 815, chain of S44 1989 → 1849 |
 | Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent
 section; the softmax inside the comb coefficients needs its `+eps` (1e-6 entries grow to 1e-2); never edit a kernel source while
 another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`); never multicast to the sender alone (the whole PC
-froze during the first run of such a kernel): one receiver gets a plain write.
+froze during the first run of such a kernel): one receiver gets a plain write. On NoC 1 (writer kernels) a multicast rectangle runs from its high corner
+to its low one. NoC writes need source and destination equal mod 16. Keep one tile shape per unpacker, or reconfigure it in full.

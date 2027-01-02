@@ -13,16 +13,16 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 
 | | |
 |---|---|
-| Window layer (layer 0, real weights) | **0.84 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
-| Compressed-attention layer (38 of 40), 512 picked rows | **0.88 ms**; layers 2 → 3 chained with their own experts match the reference |
-| Output head, same token as the full bf16 head | **1.46 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
-| One token through all parts (*estimate*: sum of measured parts) | 38.8 ms, if about 16 cards held the weights and moving data between them were free |
+| Window layer (layer 0, real weights) | **0.76 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
+| Compressed-attention layer (38 of 40), 512 picked rows | **0.82 ms**; layers 2 → 3 chained with their own experts match the reference (error 0.4–0.6 %) |
+| Output head, same token as the full bf16 head | **1.01 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
+| One token through all parts (*estimate*: sum of measured parts) | 35.5 ms, if about 16 cards held the weights and moving data between them were free |
 | Weights on the card per layer | experts 576 B per tile instead of 1088 (**1.89× more experts per GB**), dense 1024 instead of 1088 |
 | Weight exactness | FP4: bit-exact. FP8: 122–161 dB (0–0.04 % of the values, the smallest ones, lose their last bits) |
 | Error of a weight product | 0.17 %, down from 0.8–1.9 % with bfp8 copies |
 | Against DeepSeek's `model.py` on the CPU, 12 consecutive steps | relative error 0.004–0.008 when the experts agree; 11 of 12 steps pick the same 6 experts, the other is a tie (below) |
-| 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 1.12 / 1.30 / 1.41 / 1.61 ms |
-| Speculative decoding with the checkpoint's draft head (*estimate* from measured parts) | **1.46×** on average; code 1.97×, English prose 1.26×, Korean 1.20× |
+| 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 1.01 / 1.16 / 1.26 / 1.42 ms |
+| Speculative decoding with the checkpoint's draft head (*estimate* from measured parts) | **1.67×** on average when its confidence decides how many drafts to check (always 3: 1.53×); code 2.20×, English prose 1.36×, Korean 1.38× |
 | One trace for every position | yes: the position is a device tensor (checked over 40 consecutive positions) |
 
 ![model parts](docs/model_parts.png)
@@ -60,15 +60,18 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 | Op | Cores | Time | Replaces |
 |---|---:|---:|---|
-| `Route`: exact fp32 top-6, weights, expert list | 1 RISC-V | 15 µs | ttnn chain, 90 µs |
+| `GateRoute`: router product, sqrt(softplus), exact fp32 top-6, weights, expert list | 13 | 32 µs (50 for 5 tokens) | 47 µs (82) with the top-6 alone fused |
+| `Act`: silu, clamps and expert weights between W13 and W2, one SFPU pass | 110 | 16 µs (31 for 5 tokens) | six ttnn ops, 42 µs (83) |
+| `Norm`: RMS norm with the HC mix in front, or q and kv together | 81 / 57 | 17 / 16 µs, error 0.2 % | 23 / 28 µs, error 0.3–0.8 % |
 | `HcMix`: hyper-connection mixes, sigmoids, 20 Sinkhorn iterations inside SFPU registers | 33 | 26 µs | 149 µs |
-| `HcWide`: `hc_pre`, `hc_post` | 40 | 9 / 10 µs | 22 / 34 µs |
+| `HcWide`: `hc_post` with the sum over the experts | 40 | 12 µs (24 for 5 tokens) | 22 µs (39) as two ops |
 | `WindowAttention`: rope, KV ring, mask, softmax with sink, inverse rope | 4 per token | 35 µs | ~85 µs |
 | the same + 512 rows of the compressed KV cache | 20 per token | 62 µs | |
 | `Indexer`: scores over all compressed keys, exact top 512 | 110 | 46 µs (4K keys), 177 µs (131K) | |
 | `Source`: compressor, index keys, cache append, index query | | 162 µs (4 layers), 77 µs (4 more) | |
-| `Engram`: n-gram memory of layers 1 and 14 | | 520 µs, 330 of it a 157 MB product | |
-| `Head`: 4-bit shortlist, exact bf16 rows of the best 32 | 110 | 1456 µs | 2873 µs |
+| `Engram`: n-gram memory of layers 1 and 14 | | 522 µs for 1 to 8 tokens alike, 331 of it a 157 MB product | |
+| `Head`: 4-bit copy ranks while it streams, exact bf16 rows of the best 256 | 110 | 1007 µs (5 tokens: 1042) | 2873 µs |
+| `DraftHead`: five drafts in a row with the Markov correction | 110 | 1365 µs | 2475 µs |
 
 - `WindowAttention` builds the rope rotation and the window mask from a position tensor on the card.
 - The KV ring has more slots than the window (160) when a step holds several tokens. A draft then never overwrites a row that an
@@ -78,16 +81,18 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 ## The five ideas of the last round, measured
 
-1. **Several tokens per step (speculative decoding): worth it, 1.46× on average.** The checkpoint's draft head is **DSpark**: 3 small layers
+1. **Several tokens per step (speculative decoding): worth it, 1.67× on average (estimate).** The checkpoint's draft head is **DSpark**: 3 small layers
    (128 experts, top-3) that draft 5 tokens in one pass.
-   - *Step cost* (measured): a compressed layer takes 1.26 / 1.46 / 1.59 / 1.81× one token's time for 2 / 3 / 4 / 5 tokens.
+   - *Step cost* (measured): a compressed layer takes 1.24 / 1.42 / 1.55 / 1.75× one token's time for 2 / 3 / 4 / 5 tokens.
    - *Acceptance* (measured with the whole model on the CPU, 4 texts × 320 tokens, greedy): the first draft is right 72 % of the time, and
      later ones 71–84 % once all before them were. A step with 3 drafts yields 2.63 tokens (code 3.38, English prose 2.27, Korean 2.16).
-   - *Draft cost*: about 6.2 ms per pass (one layer 0.9–1.3 ms, measured; the rest from measured parts), 16 % of a plain step.
-   - Three drafts are best on average. Code gains from four or more, Korean only from two.
+   - *Draft cost*: 4.8 ms per pass (three layers of about 1.1 ms, the heads 1.4 ms; all measured), 14 % of a plain step.
+   - *How many drafts*: DSpark's confidence head is well calibrated (drafts it calls 0.38 / 0.62 / 0.86 sure are right 33 / 64 / 91 % of the time). Checking
+     as many drafts as pay off at that confidence gives 1.67× against 1.53× with a fixed 3, at no cost in the output. (Where the text left the greedy
+     path, the outcome is unknown and counts as its confidence, in both numbers.)
 
    ![multi-token](docs/multitoken.png)
-2. **Fused custom kernels: done, −440 µs per layer** (1322 → 885). It is the biggest win of these rounds.
+2. **Fused custom kernels: done, −560 µs per layer** (1322 → 763, prefetch and S49 included). It is the biggest win of these rounds.
 3. **SRAM: weak as a store, useful as a prefetch buffer.**
    - *Resident weights* (interleaved pages): 0.4–0.9 µs saved per MB, and 75 MB no longer fits next to the op buffers.
    - *Prefetch* (S29, **in the engine**): while the HC and attention ops run on a few cores, the idle cores copy the next dense matrix's first
@@ -102,6 +107,10 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 
 ### Measured and rejected
 
+- **Prefetching the shared expert into SRAM** during the gate (S49 round): the product gains 2 µs, the ops that carry the copy lose 19. Only the 16 cores that
+  work on that expert finish earlier.
+- **Draft candidates from the base logits alone**: DSpark's Markov correction is large, 256 candidates hold the right draft in only 56 % of the cases.
+- **Sharing the gate's input by multicast**: 45 µs instead of 32. The product then waits for all of x.
 - **Host-side routing** (read the logits, top-6 on the CPU, write the ids back): 582 µs per layer, against 16 µs in
   one trace. PCIe Gen2 and the round trip rule it out.
 - **`generalized_moe_gate`** (9.6 µs, one op): it selects in bf16 and picked a wrong expert set for 192 of 200 hard
@@ -135,8 +144,8 @@ Measured in this round and dropped:
 ## Red-team review
 
 1. **The parts have not run as one model.** The longest chain is layers 2 and 3 (S44): a source layer and the layer that reads its cache and row
-   list, each with its own experts, in one trace over 4 positions. All 8 expert sets match the reference, relative error 0.004–0.012. That chain
-   takes 1989 µs, 3 % more than the sum of its separately timed parts, so the 38.8 ms (a sum) is probably a little low. It also leaves out
+   list, each with its own experts, in one trace over 4 positions. All 8 expert sets match the reference, relative error 0.004–0.006. That chain
+   takes 1849 µs, 3 % more than the sum of its separately timed parts, so the 35.5 ms (a sum) is probably a little low. It also leaves out
    card-to-card transfers and the host's lookups in the two 100 GB engram tables.
 2. **Expert flips.** With HiFi3, 1 of 12 steps picks a different 6th expert (329 instead of 38). The two scores are 10.2037 and
    10.2030 on the card. Three of the 12 steps have such a tie (gap below 0.001, `bench/s28_ties.py`). An earlier run with
@@ -147,14 +156,15 @@ Measured in this round and dropped:
 4. **"Lossless" has one footnote**: the FP8 scale change above. Scaling per output column would shrink it further; not done.
 5. **The multi-token step was checked on one stretch of 12 tokens.** Its cost depends on how many experts neighbouring tokens
    share: 10–11 distinct ones for 2 tokens, 23–26 for 6.
-6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 837 µs is 76 % of that bandwidth, so the next
+6. **Weight-streaming floor** (*estimate*): 281 MB per layer at 440 GB/s is ~640 µs. 763 µs is 84 % of that bandwidth, so the next
    gains are in bytes (fewer bits) or tokens per read, not in op count.
 7. **The overflow above was in the engine for two rounds.** The 12 test steps contain no large activation, so they could not show it; real engram
    rows did. Twelve good steps are not proof for a whole model.
 8. **The acceptance rates come from 1257 tokens of four texts**, late drafts from as few as 9 samples in one text. The speed-up assumes greedy decoding.
 9. **The indexer's FP4 activation quantization is not emulated.** 2–3 of 512 picked rows differ from the reference, all within 0.07 % of the score
    range of the cut.
-10. **The head's shortlist is proven by test, not by bound**: the 8 best of the copy are certain to be in it, and rank 4 was the worst seen.
+10. **The head's shortlist is proven by test, not by bound**: 1257 of 1257 agree. `margin` says how many standard deviations of the copy's error the best
+    token left out would need to win; it was below 6 in 6 of the 1257 cases (lowest 3.9), where a caller that wants certainty should read the full head.
 11. **A kernel of this project probably froze the whole PC once**: a multicast whose only receiver was its sender. The header warns about it. The kernel
     that replaced it never does that.
 
@@ -163,7 +173,7 @@ Measured in this round and dropped:
 1. A longer chain: as many real layers as fit on the card, fed with real tokens, with engram and head.
 2. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
 3. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
-4. The bfp4 head copy runs at 290 GB/s in ttnn. The FP4 kernel's 440 would bring the head to about 1 ms (*estimate*).
+4. What is not weight streaming is now about 120 µs of a layer's 763. Further fusing has little left to win.
 5. Compressed attention for 6 tokens at once: needs 120 cores as built, 110 exist.
 
 ## Device and software (measured)
@@ -179,7 +189,7 @@ Measured in this round and dropped:
 
 ```sh
 source ~/tt-env/bin/activate
-export DS4_CACHE=~/.cache/ds4                                                   # optional: packed FP4 pages, 7.6 GB per layer
+export DS4_CACHE=/mnt/data500/ds4-cache                                                   # optional: packed FP4 pages, 7.6 GB per layer
 python ds4/ref.py --layers 0 --prefill 120 --steps 12 [--no-actquant]           # CPU reference (real weights)
 python ds4/engine/test_steps.py ds4/results/ref_L0_p120_s12_noaq.pt fp4         # 12 steps, native formats (bfp8: the ttnn path)
 python ds4/bench/s8_layer_time.py 0 fp4                                         # layer time by trace replay

@@ -149,8 +149,8 @@ void kernel_main() {
     auto load_x = [&]() { if constexpr (OWNX) { arrived(l); cb_push_back(cb_x, KT); ++loaded; } };
     if (nu) load_x();
     for (uint32_t u = 0; u < nu; ++u) {
-#ifdef W8_BFP4                                           // the output head: native bfp4 tiles, 8 to a page (head_ops.py)
-        if (slot >= S8) stream.template operator()<8, 1, 4608>(sw8, (slot - S8) * NT + col, cb_w8);
+#ifdef W8_TP                                             // head_ops.py: block-float tiles, W8_TP of them to a page of W8_PB bytes
+        if (slot >= S8) stream.template operator()<W8_TP, 1, W8_PB>(sw8, (slot - S8) * NT + col, cb_w8);
 #else
         if (slot >= S8) stream.template operator()<4, 1>(sw8, (slot - S8) * NT + col, cb_w8);
 #endif

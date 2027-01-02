@@ -17,6 +17,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#ifdef ADD_BASE
+#include "api/compute/eltwise_binary_sfpu.h"
+#endif
 #include "fp4_lut.h"
 #ifdef TRISC_UNPACK
 inline void force_exp(uint32_t on) {   // on: unpacker 0 uses exponent 127 for every group and expects no exponent section
@@ -85,8 +88,20 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 4; ++i) matmul_tiles(cb_x, cb_w8, xoff + k + i, i, 0);
                 cb_pop_front(cb_w8, 4);
             }
+#ifdef ADD_BASE                                          // DraftHead: plus a finished tile (bf16, CB 12)
+            cb_wait_front(12, 1);
+            reconfig_data_format_srca(cb_w8, 12);
+            copy_init(12); copy_tile(12, 0, 1);
+            add_binary_tile_init(); add_binary_tile(0, 1, 0);
+            reconfig_data_format_srca(12, cb_w8);
+            matmul_init(cb_x, cb_w8, 1);
+#else
             MATH((_llk_math_eltwise_unary_sfpu_params_(rescale<SCALE_BF16>, 0, VectorMode::RC_custom)));
+#endif
             tile_regs_commit();
+#ifdef ADD_BASE
+            cb_pop_front(12, 1);
+#endif
             cb_reserve_back(cb_out, 1);
             tile_regs_wait();
             pack_tile(0, cb_out);
