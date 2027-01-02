@@ -21,7 +21,8 @@ same code can be captured in a trace later.
 import math
 import torch
 import ttnn
-from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages
+from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, Route, WindowAttention
+from hc_ops import HcMix, HcWide
 
 L1 = ttnn.L1_MEMORY_CONFIG
 DR = ttnn.DRAM_MEMORY_CONFIG
@@ -98,17 +99,22 @@ class Layer:
     """One decode layer's weights and state on the card."""
 
     def __init__(self, cfg, ck, L, ref_blk, expert_fmt=ttnn.bfloat8_b, dense_fmt=ttnn.bfloat8_b, n_experts=None,
-                 load_experts=True, l1_weights=()):
+                 load_experts=True, l1_weights=(), tokens=1):
         dev = cfg.dev
-        self.cfg, self.L, self.dev = cfg, L, dev
+        self.cfg, self.L, self.dev, self.T = cfg, L, dev, tokens      # tokens per step (native path only)
         p = f"layers.{L}."
         g = lambda n: ck.get(p + n)
         self.ratio = ref_blk.attn.compress_ratio
         assert self.ratio == 0, "draft: window-only layers first"
         # --- hyper-connections
         self.hc = {}
+        self.native = dense_fmt == "fp8"      # native formats + the fused ops of S21-S24
+        self.hcw = HcWide(dev, D)
         for s in ("attn", "ffn"):
             fn, base, scale = g(f"hc_{s}_fn"), g(f"hc_{s}_base"), g(f"hc_{s}_scale")
+            if self.native:
+                self.hc[s] = HcMix(dev, fn, base, scale, tokens=tokens)
+                continue
             self.hc[s] = dict(fn3=tile(fn.t().reshape(HCNB, HC * D // HCNB, 24).unsqueeze(0), dev, ttnn.float32, DR),
                               consts=tile(_consts(scale, base), dev, ttnn.float32, DR))
         self.attn_norm = _Norm(cfg, g("attn_norm.weight"), 10)
@@ -116,11 +122,11 @@ class Layer:
         # --- attention
         self.q_norm = _Norm(cfg, g("attn.q_norm.weight"), 10)
         self.kv_norm = _Norm(cfg, g("attn.kv_norm.weight"), 8)
-        self.native = dense_fmt == "fp8"
         if self.native:                       # the checkpoint's own FP8, multiplied as it is (S22)
             a = f"layers.{L}.attn."
             self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"])       # same input: one op
-            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight")
+            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=tokens)     # writes [tokens * NH, HD]
+            self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size)
             self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG)
             self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight")
         else:
@@ -173,14 +179,15 @@ class Layer:
         g, dev, expert_fmt, n = self._get, self.dev, self.expert_fmt, self.n_experts
         if expert_fmt == "fp4":          # the checkpoint's own 4 bits, decoded by the op that multiplies them (S20/S21)
             parts = lambda e, w: self._ck.fp4_parts(f"layers.{self.L}.ffn.experts.{e}.{w}.weight")
-            self.W13 = upload_fp4(dev, lambda e: tuple(torch.cat(t) for t in zip(parts(e, "w1"), parts(e, "w3"))), n)
-            self.W2 = upload_fp4(dev, lambda e: parts(e, "w2"), n)
+            self.W13 = upload_fp4(dev, lambda e: tuple(torch.cat(t) for t in zip(parts(e, "w1"), parts(e, "w3"))), n, cache=f"L{self.L}_W13")
+            self.W2 = upload_fp4(dev, lambda e: parts(e, "w2"), n, cache=f"L{self.L}_W2")
             sh = f"layers.{self.L}.ffn.shared_experts."          # the FP8 shared expert is the op's 7th slot
             s13, c13, _ = fp8_common_scale(self._ck, [sh + "w1.weight", sh + "w3.weight"])
             s2, c2, _ = fp8_common_scale(self._ck, sh + "w2.weight")
             self.sh13, self.sh2 = upload_pages(dev, pack_fp8(s13)), upload_pages(dev, pack_fp8(s2))
-            self.op13 = NativeGemv(dev, D, 2 * I, n4=K, n8=1, scale=c13)
-            self.op2 = NativeGemv(dev, I, D, n4=K, n8=1, scale=c2, per_slot_x=True)
+            self.route_op = Route(dev, self.T, K, E, 1.5)
+            self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13)
+            self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1)
             return
         name = lambda e, w: f"ffn.experts.{e}.{w}.weight" if e < n else f"ffn.shared_experts.{w}.weight"
         tot = n + self.shared_in_sparse
@@ -199,6 +206,13 @@ class Layer:
     def load_state(self, state, pos):
         """Window KV cache from the reference layer's state (as it is before the decode step at `pos`)."""
         win = state["attn.window_kv_cache"][0]            # [128, 512], slot t % 128 holds position t
+        self.pos = pos
+        if self.native:
+            self.ring = self.attn.new_ring(win.float(), pos)
+            self.gate_bias_t = tile(self.gate_bias[None].expand(32, -1), self.dev, ttnn.float32)
+            self.pos_t = ttnn.from_torch(torch.full((1, 8), pos, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                         device=self.dev, memory_config=L1)
+            return
         # [1, 1, 160, 512]: 128 ring slots + 32 zero rows, so the sink column (128) has a zero value row and the
         # cache is both K and V of the attention without any concat (S14)
         self.kcache = tile(torch.cat([win.float(), torch.zeros(32, HD)]).view((self.win + 32) // 32, 1, 32, HD), self.dev,
@@ -298,17 +312,26 @@ class Layer:
                 per_core_M=rows // 32, per_core_N=2, transpose_mcast=False, fused_activation=None))
         return ttnn.matmul(x, R, program_config=getattr(self, key), memory_config=L1, compute_kernel_config=self.cfg.ck_hifi)
 
+    def set_pos(self, pos):
+        """Native path: the only thing that changes between steps, so one trace serves all of them (S25)."""
+        self.pos = pos
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.full((1, 8), pos, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.pos_t)
+
+    def attention_native(self, x):
+        qkv = self.wqkv(x)
+        q = self.wq_b(self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm))
+        kv = self.rms(ttnn.slice(qkv, (0, QR), (32, QR + HD)), self.kv_norm)
+        return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t)))
+
     def attention(self, x):
+        if self.native:
+            return self.attention_native(x)
         st = self.step_tensors()
         p = self.pos
         Rq, Rk, Ri = st["rope"]
-        if self.native:
-            qkv = self.wqkv(x)
-            qa, kv = ttnn.slice(qkv, (0, 0), (32, QR)), ttnn.slice(qkv, (0, QR), (32, QR + HD))
-        else:
-            qa, kv = self.mm(x, self.wq_a, self.pc["wq_a"]), self.mm(x, self.wkv, self.pc["wkv"])
-        qr = self.rms(qa, self.q_norm)
-        q = self.wq_b(qr) if self.native else self.mm(qr, self.wq_b, self.pc["wq_b"])                   # [32(1), 32768]
+        kv = self.mm(x, self.wkv, self.pc["wkv"])
+        qr = self.rms(self.mm(x, self.wq_a, self.pc["wq_a"]), self.q_norm)
+        q = self.mm(qr, self.wq_b, self.pc["wq_b"])                   # [32(1), 32768]
         q = ttnn.reshape(ttnn.slice(q, (0, 0), (1, NH * HD)), (NH, HD))
         q = self.rope(q, Rq)
         kv = self.rms(kv, self.kv_norm)
@@ -325,8 +348,6 @@ class Layer:
         V = Kx
         o = self.mm(prob, V, ck=self.cfg.ck_hifi)                      # [64, 512]
         o = self.rope(o, Ri)
-        if self.native:                                                # row g = group g's 8 heads
-            return self.wo_b(self.wo_a(ttnn.reshape(o, (1, 1, OG, NH // OG * HD))))
         og = ttnn.reshape(o, (1, OG, 1, NH // OG * HD))                # [1, 8, 1, 4096]
         og = ttnn.pad(og, [(0, 0), (0, 0), (0, 31), (0, 0)], 0.0)
         y = ttnn.sparse_matmul(og, self.wo_a, sparsity=self._const["sp8"], indices=self._const["idx8"],
@@ -365,9 +386,26 @@ class Layer:
         w = ttnn.multiply(ttnn.divide(w, ttnn.sum(w, dim=-1, keepdim=True)), self.route_scale, dtype=ttnn.bfloat16)
         return idx, w
 
+    def experts(self, x, idx16, wk):
+        """Routed + shared experts in the checkpoint's formats. wk [1, nk, 32, 1]: weight of each token row in each slot."""
+        nk = idx16.shape[-1]
+        h = self.op13(x, self.W13, idx16, self.sh13)
+        gt = ttnn.clamp(ttnn.slice(h, (0, 0, 0, 0), (1, nk, 32, I)), max=self.limit)
+        up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, nk, 32, 2 * I)), min=-self.limit, max=self.limit)
+        a = ttnn.multiply(ttnn.multiply(gt, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU]), wk)
+        y = self.op2(a, self.W2, idx16, self.sh2)
+        return ttnn.reshape(ttnn.sum(y, dim=1, keepdim=True), (32, D))
+
     def moe(self, x):
-        st = self.step_tensors()
+        st = None if self.native else self.step_tensors()
         # gate: direct GEMV, fp32 accumulate + fp32 output (S18: 113 -> 31 us vs the K-split)
+        if self.native:
+            lg = ttnn.matmul(x, self.gate_w, program_config=self.pc["gate"], memory_config=L1, compute_kernel_config=self.cfg.ck_hifi,
+                             dtype=ttnn.float32)
+            scores = ttnn.sqrt(ttnn.softplus(lg, beta=1.0, threshold=20.0))
+            idx16, wk = self.route_op(scores, ttnn.add(scores, self.gate_bias_t))
+            self._last_idx = idx16
+            return self.experts(x, idx16, wk)
         logits = ttnn.slice(ttnn.matmul(x, self.gate_w, program_config=self.pc["gate"], memory_config=L1,
                                         compute_kernel_config=self.cfg.ck_hifi, dtype=ttnn.float32), (0, 0), (1, E))
         scores = ttnn.sqrt(ttnn.softplus(logits, beta=1.0, threshold=20.0))
@@ -405,6 +443,8 @@ class Layer:
 
     def forward(self, H, pre_attn):
         """H: [32, 5120] (rows 0..3 streams); pre_attn: PRE coefficients for this layer's attention input."""
+        if self.native:
+            return self.forward_native(H, pre_attn)
         a_pre, a_post, a_comb = self.hc_mix(H, "attn")
         x = self.rms(self.hc_pre(H, pre_attn), self.attn_norm)
         X = self.attention(x)
@@ -415,6 +455,16 @@ class Layer:
         H = self.hc_post(X, H, f_post, f_comb)
         self.pos += 1
         return H, f_pre
+
+    def forward_native(self, H, pre):
+        """The same with the fused ops. pre: tile 0 = PRE (bf16), i.e. the previous HcMix output or a [32, 32] tile."""
+        if pre.dtype != ttnn.bfloat16:
+            pre = ttnn.typecast(pre, ttnn.bfloat16)
+        for s, norm, sub in (("attn", self.attn_norm, self.attention), ("ffn", self.ffn_norm, self.moe)):
+            coef = self.hc[s](H)
+            X = sub(self.rms(self.hcw.pre(H, pre), norm))
+            H, pre = self.hcw.post(X, H, coef), coef
+        return H, pre
 
 
 def _consts(scale, base):

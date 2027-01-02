@@ -28,13 +28,13 @@ for name, k, n, psx, parts, dense, pc in (
     want = torch.stack([x[0, i if psx else 0, :4].double() @ dense(int(e)).double() for i, e in enumerate(ids)])
     X = tt(x, dev, mem=L1)
     wf = upload_fp4(dev, parts, NE)
-    for ns in (1, 3, 6, 8, 12):
-        op = NativeGemv(dev, k, n, n4=NK, per_slot_x=psx, senders=ns)
+    for infl in (2, 4, 6):
+        op = NativeGemv(dev, k, n, n4=NK, per_slot_x=psx, inflight=infl)
         y = ttnn.to_torch(op(X, wf, idx)).float()[0, :, :4]
         t = time_trace(dev, lambda: op(X, wf, idx), iters=50) * 1e6
         by = NK * (k // 32) * (n // 32) * 576
-        res[f"{name}_fp4_senders{ns}"] = dict(us=t, rel=rel(y, want), GBps=by / t / 1e3)
-        print(f"{name} FP4 fused  senders={ns:2d}: {t:6.1f} us  {by / t / 1e3:5.0f} GB/s packed  rel err {rel(y, want):.5f}", flush=True)
+        res[f"{name}_fp4_inflight{infl}"] = dict(us=t, rel=rel(y, want), GBps=by / t / 1e3)
+        print(f"{name} FP4 fused  inflight={infl}: {t:6.1f} us  {by / t / 1e3:5.0f} GB/s packed  rel err {rel(y, want):.5f}", flush=True)
     ttnn.deallocate(wf)
     wb = _upload_experts(dev, dense, NE, ttnn.bfloat8_b)
     f = lambda: ttnn.sparse_matmul(X, wb, sparsity=sp, indices=idx, program_config=pc, is_input_a_sparse=psx, is_input_b_sparse=True,

@@ -7,6 +7,8 @@ the checkpoint's `in` axis.
 """
 import math
 import os
+import struct
+import numpy as np
 import torch
 import ttnn
 
@@ -41,66 +43,73 @@ def pack_fp4(codes, sexp, unit0=0):
     return pages
 
 
-def upload_fp4(dev, get_parts, n, chunk=16):
-    """get_parts(e) -> (codes, sexp) of expert e. One interleaved DRAM tensor, page = packed page."""
+def upload_fp4(dev, get_parts, n, chunk=16, cache=None):
+    """get_parts(e) -> (codes, sexp) of expert e. One interleaved DRAM tensor, page = packed page. With DS4_CACHE set, the
+    packed pages are kept in $DS4_CACHE/<cache>.npy (packing 384 experts takes minutes)."""
+    path = cache and os.environ.get("DS4_CACHE") and os.path.join(os.environ["DS4_CACHE"], f"{cache}_{n}.npy")
+    if path and os.path.exists(path):
+        return upload_pages(dev, torch.from_numpy(np.load(path)))
     parts = []
     for e0 in range(0, n, chunk):
         for e in range(e0, min(n, e0 + chunk)):
             c, s = get_parts(e)
             parts.append(pack_fp4(c, s, unit0=e * (c.shape[0] // 32)))
     w = torch.cat(parts)
+    if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.save(path + ".tmp.npy", w.numpy()); os.replace(path + ".tmp.npy", path)
     return ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 class NativeGemv:
-    """y[slot] = x(or x[slot]) @ W[slot]^T over nk slots of a [n, k] matrix each: the first n4 slots are FP4 matrices picked by
-    `idx` out of w4, the others are the FP8 matrices of w8 in order (scale: their common power-of-two scale).
-    x [.., 32, k] bf16 in L1, rows 0..15 used; y [1, nk, 32, n] bf16 in L1, or [1, 1, 32, nk * n] with diag = nk (grouped
-    matrix: group g's input is row g of x, every group's output goes to row 0)."""
+    """y[slot] = x(or x[slot]) @ W[slot]^T over nk = n4 + n8 slots of a [n, k] matrix each: the first n4 slots are FP4 matrices
+    picked by `idx` out of w4 (idx entries after the last used one may be 0xFFFF: skipped), the others are the FP8 matrices of
+    w8 in order (scale: their common power-of-two scale). Rows 0..15 of x are used (one token per row).
+      x     one input for all slots: [.., 32, k];   per_slot_x: [1, nk, 32, k]. bf16 tiles, interleaved L1
+      y     [1, nk, 32, n] bf16 L1;   grouped: [1, 1, 32, nk * n];   heads = h: [tokens * n / (32 h), 32 h] per head rows
+      grouped: slot g runs on grid row g, its x [g] is multicast along that row
+      zero_skipped: skipped slots get zero output (else their output is undefined)"""
 
-    def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, diag=0, fp32=True, fidelity=ttnn.MathFidelity.LoFi,
-                 defines=(), inflight=4, senders=1, cost8=1.0):
+    def __init__(self, dev, k, n, n4=0, n8=0, per_slot_x=False, scale=None, grouped=False, heads=0, tokens=1, zero_skipped=False,
+                 fp32=True, fidelity=ttnn.MathFidelity.LoFi, defines=(), inflight=4):
         defines = [(d, "1") for d in defines]
         if n8:
             e = 127 - 112 + round(math.log2(scale))                 # bf16 bits of scale * 2^-112 (native_gemv_compute.cpp)
             assert 0 < e < 255 and 2.0 ** round(math.log2(scale)) == scale
             defines.append(("SCALE_BF16", str(e << 7)))
-        self.defines, self.ns, self.inflight, self.diag, self.n4 = defines, senders, inflight, diag, n4
+        self.defines, self.inflight, self.n4, self.n8, self.heads, self.tokens, self.zero = defines, inflight, n4, n8, heads, tokens, zero_skipped
         nk = n4 + n8
         self.dev, self.KT, self.NT, self.nk, self.psx, self.fp32, self.fid = dev, k // 32, n // 32, nk, per_slot_x, fp32, fidelity
         G = dev.compute_with_storage_grid_size()
-        nc = G.x * G.y                                              # x is multicast to the full grid
-        # contiguous runs of units of about equal cost (an FP8 unit counts cost8 FP4 units); core 0 also sends x: short run
-        cost = [1.0] * (n4 * self.NT) + [cost8] * (n8 * self.NT)
-        if n4 and n8 and cost8 != 1.0:
-            total, edges, acc, u = sum(cost), [0], 0.0, 0
-            for i in range(nc):
-                while u < len(cost) and acc + cost[u] / 2 < total * (i + 1) / nc:
-                    acc += cost[u]; u += 1
-                edges.append(u)
-            edges[-1] = len(cost)
-            runs = [(edges[i], edges[i + 1] - edges[i]) for i in range(nc)]
+        vc = lambda x, y: dev.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        rect = lambda y0, y1: [vc(0, y0).x, vc(0, y0).y, vc(G.x - 1, y1).x, vc(G.x - 1, y1).y]
+        # per core: coordinates, static run (u0, nu), sender?, rectangle, receivers, first x page, (core number, cores) of the split
+        self.work = []
+        if grouped:
+            assert nk <= G.y and not n4
+            q, r = divmod(self.NT, G.x)
+            for g in range(nk):
+                u = g * self.NT
+                for i in range(G.x):
+                    m = q + (i >= G.x - r)
+                    self.work.append((ttnn.CoreCoord(i, g), u, m, i == 0, rect(g, g), G.x - 1, g * self.KT, 0, 0)); u += m
+            self.cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(G.x - 1, nk - 1))})
         else:
-            q, r = divmod(len(cost), nc)
-            runs, u = [], 0
+            nc = G.x * G.y
             for i in range(nc):
-                m = q + (i >= nc - r); runs.append((u, m)); u += m
-        self.work = [(ttnn.CoreCoord(i % G.x, i // G.x), *r) for i, r in enumerate(runs)]
-        self.cores = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
-        a, b = (dev.worker_core_from_logical_core(c) for c in (ttnn.CoreCoord(0, 0), ttnn.CoreCoord(G.x - 1, G.y - 1)))
-        self.rect = [a.x, a.y, b.x, b.y]
-        self.out_shape = ttnn.Shape([1, 1, 32, nk * n] if diag else [1, nk, 32, n])
+                self.work.append((ttnn.CoreCoord(i % G.x, i // G.x), 0, 0, i == 0, rect(0, G.y - 1), nc - 1, 0, i, nc))
+            self.cores = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
+        self.out_shape = ttnn.Shape([tokens * n // (32 * heads), 32 * heads] if heads else [1, 1, 32, nk * n] if grouped else [1, nk, 32, n])
 
-    def __call__(self, x, w4=None, idx=None, w8=None):
-        y = ttnn.allocate_tensor_on_device(self.out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, ttnn.L1_MEMORY_CONFIG)
+    def __call__(self, x, w4=None, idx=None, w8=None, out=None):
+        y = out if out is not None else ttnn.allocate_tensor_on_device(self.out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, ttnn.L1_MEMORY_CONFIG)
         KT, NT, n4, infl = self.KT, self.NT, self.n4, self.inflight
-        XT = KT * (self.nk if self.psx else 1)
         cb = lambda i, fmt, page, n, extra=(): ttnn.CBDescriptor(total_size=page * n, core_ranges=self.cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=j, data_format=fmt, page_size=page) for j in (i, *extra)])
         half = ttnn.TileDescriptor(16, 32, False)
         cb16 = lambda i, n: ttnn.CBDescriptor(total_size=1024 * n, core_ranges=self.cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=1024, tile=half)])
-        cbs = [cb16(0, XT), cb16(16, 2), cb16(6, 1)]
+        cbs = [cb16(0, KT), cb16(16, 2), cb16(6, 1), cb(8, ttnn.uint32, 64, 1), cb(9, ttnn.uint32, 64, 1)]
         if n4:
             cbs += [cb(1, ttnn.bfloat4_b, 512, 16 * infl), cb(2, ttnn.uint32, 512, 2 * infl), cb(4, ttnn.bfloat8_b, 1088, 2 * KT, (5,)),
                     cb(3, ttnn.uint16, idx.buffer_aligned_page_size(), 1)]
@@ -108,37 +117,64 @@ class NativeGemv:
             cbs.append(cb(7, ttnn.fp8_e4m3, 1024, 8 * infl))
         t4, ti, t8 = w4 or w8, idx or w8, w8 or w4                  # absent inputs: any valid buffer, never read
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        step = len(self.work) // self.ns                            # senders spread over the grid
-        for i, (c, u0, m) in enumerate(self.work):
-            rr[c.x][c.y] = [x.buffer_address(), t4.buffer_address(), ti.buffer_address(), u0, m, i // step if i % step == 0 else 255,
-                            *self.rect, t8.buffer_address()]
-            rw[c.x][c.y] = [y.buffer_address(), u0, m]
-            rc[c.x][c.y] = [u0, m]
+        rr, rw = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, u0, m, sender, rect, ndest, xb, i, nc in self.work:
+            rr[c.x][c.y] = [x.buffer_address(), t4.buffer_address(), ti.buffer_address(), u0, m, 0 if sender else 255, *rect, t8.buffer_address(),
+                            ndest, xb, i, nc]
+            rw[c.x][c.y] = [y.buffer_address(), i, nc]
         cfg = ttnn.ComputeConfigDescriptor()
         cfg.math_fidelity = self.fid; cfg.fp32_dest_acc_en = self.fp32; cfg.math_approx_mode = True
         kern = lambda f, ct, rt, c: ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=self.cores, compile_time_args=ct,
                                                           runtime_args=rt, defines=self.defines, config=c, compiler_include_paths=[KDIR])
-        ks = [kern("native_gemv_reader.cpp", [KT, NT, XT, len(self.work) - 1, infl, rot_of(KT), self.ns, n4] + acc(x) + acc(t4) + acc(ti) + acc(t8),
+        own = int(self.psx)
+        ks = [kern("native_gemv_reader.cpp", [KT, NT, KT, own, infl, rot_of(KT), 1, n4, self.n8] + acc(x) + acc(t4) + acc(ti) + acc(t8),
                    rr, ttnn.ReaderConfigDescriptor()),
-              kern("native_gemv_writer.cpp", [KT, NT, n4, self.diag] + acc(y), rw, ttnn.WriterConfigDescriptor()),
-              kern("native_gemv_compute.cpp", [KT, NT, XT, 4 if self.fp32 else 8, n4], rc, cfg)]
+              kern("native_gemv_writer.cpp", [KT, NT, n4, self.heads, self.tokens, int(self.zero)] + acc(y), rw, ttnn.WriterConfigDescriptor()),
+              kern("native_gemv_compute.cpp", [KT, NT, KT, 4 if self.fp32 else 8, n4, own], ttnn.RuntimeArgs(), cfg)]
         io = [x] + [t for t in (w4, idx, w8) if t is not None] + [y]
         return ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=ks, semaphores=[
-            ttnn.SemaphoreDescriptor(id=g, core_ranges=self.cores, initial_value=0) for g in range(self.ns)], cbs=cbs))
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)], cbs=cbs))
+
+
+class Route:
+    """Top-K routing of T token rows in one single-core RISC-V kernel (kernels/route.cpp)."""
+
+    def __init__(self, dev, tokens, k, n_experts, scale):
+        self.dev, self.T, self.K, self.E, self.scale = dev, tokens, k, n_experts, scale
+        self.nk = tokens * k + 1
+        self.core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+
+    def __call__(self, scores, biased):
+        """scores, biased: fp32 tiles [32, E] (L1). -> idx [1, 1, 1, nk] uint16 row-major, w [1, nk, 32, 1] bf16 tiles."""
+        al = lambda shape, dt, lay: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, lay, self.dev, ttnn.L1_MEMORY_CONFIG)
+        idx, w = al([1, 1, 1, self.nk], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        io, page = [scores, biased, idx, w], idx.buffer_aligned_page_size()
+        rt = ttnn.RuntimeArgs()
+        rt[0][0] = [t.buffer_address() for t in io] + [struct.unpack("<I", struct.pack("<f", self.scale))[0]]
+        size = self.T * self.E * 8 + 2048 + page
+        size = (size + 63) // 64 * 64
+        cb = ttnn.CBDescriptor(total_size=size, core_ranges=self.core, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=size)])
+        k = ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "route.cpp"), core_ranges=self.core,
+                                  compile_time_args=[self.T, self.K, self.E, page] + sum((acc(t) for t in io), []), runtime_args=rt,
+                                  config=ttnn.ReaderConfigDescriptor())
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb]))
+        return idx, w
 
 
 class Fp8Dense:
-    """A dense FP8 weight (or several with the same input, stacked along `out`; or a grouped one) with its op."""
+    """A dense FP8 weight (or several with the same input, stacked along `out`; or a grouped one: x [1, groups, 32, k]) with its op."""
 
     def __init__(self, dev, ck, names, groups=1, **kw):
         w, self.scale, self.snr = fp8_common_scale(ck, names)
         n, k = w.shape
         self.n, self.w = n, upload_pages(dev, pack_fp8(w))
-        self.op = NativeGemv(dev, k, n // groups, n8=groups, scale=self.scale, diag=groups if groups > 1 else 0, **kw)
+        self.op = NativeGemv(dev, k, n // groups, n8=groups, scale=self.scale, grouped=groups > 1, **kw)
 
-    def __call__(self, x):
-        return ttnn.reshape(self.op(x, w8=self.w), (32, self.n))
+    def __call__(self, x, out=None):
+        y = self.op(x, w8=self.w, out=out)
+        return y if self.op.heads else ttnn.reshape(y, (32, self.n))
 
 
 def pack_fp8(w):
@@ -170,3 +206,67 @@ def fp8_common_scale(ck, names):
         out.append(q.view(torch.uint8))
     snr = 10 * math.log10(tot / max(err, 1e-300))
     return torch.cat(out).view(torch.float8_e4m3fn), 2.0 ** top, snr
+
+
+class WindowAttention:
+    """Sliding-window attention of `tokens` consecutive tokens in one op (kernels/attn_*.cpp): the position comes from a device
+    tensor, so one trace serves every step. ring [slots, 512]: KV rows at position % slots (slots >= window + tokens - 1: a
+    draft token never overwrites a row an earlier one still needs, and rejected drafts are simply written over)."""
+
+    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8):
+        self.dev, self.T, self.H, self.KT, self.win, self.hg = dev, tokens, heads, dim // 32, window, heads // groups
+        self.slots = (window + tokens - 1 + 31) // 32 * 32 if tokens > 1 else window
+        self.rt = 2 * freqs.shape[1] // 32
+        t = torch.cat([freqs.real.float(), freqs.imag.float()], 1).contiguous()
+        self.table = ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        s = torch.full((heads, 32), -1e30); s[:, 0] = sink
+        self.sink = ttnn.from_torch(s, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+        b = struct.unpack("<I", struct.pack("<f", scale))[0]
+        self.defines = [("SCALE_HI", str(b >> 16)), ("SCALE_LO", str(b & 0xFFFF))]
+        G = dev.compute_with_storage_grid_size()
+        self.nb = heads // 16
+        self.xy = [ttnn.CoreCoord(i % G.x, i // G.x) for i in range(tokens * self.nb)]
+        self.cores = ttnn.num_cores_to_corerangeset(len(self.xy), G, row_wise=True)
+        # written by the op, zero elsewhere for ever (rows of absent tokens must stay finite)
+        self.out = ttnn.from_torch(torch.zeros(1, groups, 32, self.hg * dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    def new_ring(self, kv, pos):
+        """kv [window, dim]: rotated rows, slot q % window holds position q < pos."""
+        r = torch.zeros(self.slots, kv.shape[1])
+        for q in range(max(0, pos - self.win), pos):
+            r[q % self.slots] = kv[q % self.win]
+        return ttnn.from_torch(r, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    def __call__(self, q, kv, ring, pos):
+        """q [tokens * heads, dim] tiles, kv [32, dim] (row t), pos: uint32 [1, 8] row-major device tensor."""
+        KT, T, ST = self.KT, self.T, self.slots // 32
+        half = ttnn.TileDescriptor(16, 32, False)
+        def cb(i, fmt, page, n, h=True):
+            f = dict(buffer_index=i, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=page * n, core_ranges=self.cores, format_descriptors=[ttnn.CBFormatDescriptor(**f, **(dict(tile=half) if h else {}))])
+        B, F = ttnn.bfloat16, ttnn.float32
+        cbs = [cb(0, B, 1024, KT), cb(1, B, 2048, 1 + 2 * self.rt, False), cb(2, B, 2048, ST * KT, False), cb(3, B, 2048, ST, False), cb(4, F, 2048, 1),
+               cb(5, B, 1024, KT), cb(6, ttnn.uint32, 64 + 128 * self.rt, 1, False), cb(7, ttnn.uint32, 64, 1, False), cb(8, F, 2048, KT), cb(9, F, 2048, ST),
+               cb(10, F, 2048, KT), cb(11, B, 1024, 1), cb(16, B, 1024, KT), cb(17, B, 1024, KT)]
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        nocs = []
+        for c in self.xy:
+            v = self.dev.worker_core_from_logical_core(c); nocs += [v.x, v.y]
+        rd = [q, kv, ring, self.table, self.sink, pos]; wr = [ring, self.out, pos]
+        for i, c in enumerate(self.xy):
+            t, b = divmod(i, self.nb)
+            rr[c.x][c.y] = [x.buffer_address() for x in rd] + [t, b]
+            rw[c.x][c.y] = [x.buffer_address() for x in wr] + [t, b, len(self.xy)] + (nocs if b == 0 else [])
+            rc[c.x][c.y] = [int(b == 0)]
+        cfg = ttnn.ComputeConfigDescriptor()
+        cfg.math_fidelity = ttnn.MathFidelity.HiFi4; cfg.fp32_dest_acc_en = True; cfg.dst_full_sync_en = True; cfg.math_approx_mode = False
+        m = [ttnn.UnpackToDestMode.Default] * 64; m[4] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = m
+        kern = lambda f, ct, rt, c: ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=self.cores, compile_time_args=ct, runtime_args=rt,
+                                                          defines=self.defines, config=c, compiler_include_paths=[KDIR])
+        ks = [kern("attn_reader.cpp", [T, self.slots, self.win, KT, self.rt] + sum((acc(x) for x in rd), []), rr, ttnn.ReaderConfigDescriptor()),
+              kern("attn_writer.cpp", [T, self.slots, KT, self.hg] + sum((acc(x) for x in wr), []), rw, ttnn.WriterConfigDescriptor()),
+              kern("attn_compute.cpp", [KT, ST, self.rt], rc, cfg)]
+        return ttnn.generic_op(rd + [self.out], ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=[
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]))

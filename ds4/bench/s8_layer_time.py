@@ -22,9 +22,11 @@ lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, dense_fmt="fp8" if fmt == "fp4" els
 lay.load_state(d["state"], P)
 H = tile(pad_rows(d["h_in"][0, 0]), dev)
 PRE = tile(pad_rows(d["pre_in"][0, 0][None]), dev, ttnn.float32)
-lay.step_tensors()
+if not lay.native:
+    lay.step_tensors()
 x = lay.rms(lay.hc_pre(H, PRE), lay.attn_norm)
-pre, post, comb = lay.hc_mix(H, "attn")
+if not lay.native:
+    pre, post, comb = lay.hc_mix(H, "attn")
 X = lay.attention(x)
 
 def fixed_pos(fn):
@@ -41,6 +43,24 @@ stages = {
     "moe(routed+shared)": lambda: lay.moe(x),
     "LAYER": lambda: lay.forward(H, PRE),
 }
+if lay.native:                                                       # the fused ops (S21-S24)
+    PRE = ttnn.typecast(PRE, ttnn.bfloat16)
+    coef = lay.hc["attn"](H)
+    def routing():
+        lg = ttnn.matmul(x, lay.gate_w, program_config=lay.pc["gate"], memory_config=ttnn.L1_MEMORY_CONFIG,
+                         compute_kernel_config=cfg.ck_hifi, dtype=ttnn.float32)
+        sc = ttnn.sqrt(ttnn.softplus(lg, beta=1.0, threshold=20.0))
+        return lay.route_op(sc, ttnn.add(sc, lay.gate_bias_t))
+    idx16, wk = routing()
+    qkv = lay.wqkv(x); qr = lay.rms(ttnn.slice(qkv, (0, 0), (32, 1280)), lay.q_norm); kvn = lay.rms(ttnn.slice(qkv, (0, 1280), (32, 1792)), lay.kv_norm)
+    qh = lay.wq_b(qr); woa = lay.wo_a(lay.attn.out)
+    h13 = lay.op13(x, lay.W13, idx16, lay.sh13); a2 = ttnn.slice(h13, (0, 0, 0, 0), (1, 7, 32, 2304)); y2 = lay.op2(a2, lay.W2, idx16, lay.sh2)
+    stages.update({"hc_mix": lambda: lay.hc["attn"](H), "hc_pre+norm": lambda: lay.rms(lay.hcw.pre(H, PRE), lay.attn_norm),
+                   "hc_post": lambda: lay.hcw.post(X, H, coef), "  gate + routing": routing, "  wq_a + wkv": lambda: lay.wqkv(x), "  wq_b": lambda: lay.wq_b(qr), "  window attention": lambda: lay.attn(qh, kvn, lay.ring, lay.pos_t),
+                   "  wo_a": lambda: lay.wo_a(lay.attn.out), "  wo_b": lambda: lay.wo_b(woa),
+                   "  W13 (7 experts)": lambda: lay.op13(x, lay.W13, idx16, lay.sh13), "  W2 (7 experts)": lambda: lay.op2(a2, lay.W2, idx16, lay.sh2),
+                   "  sum over experts": lambda: ttnn.sum(y2, dim=1, keepdim=True)})
+    stages["LAYER"] = stages.pop("LAYER")
 res = {}
 for name, fn in stages.items():
     t = time_trace(dev, fixed_pos(fn), iters=30)

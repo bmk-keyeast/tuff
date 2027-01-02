@@ -115,6 +115,23 @@ def engram_tables(ck, M, args, tok_dir, seqs):
     return out
 
 
+def patch_small_engram(ck, layers):
+    """The engram layers' small tensors also live in the 101 GB shards: fetched by range, served from memory by ck.raw."""
+    p = os.path.join(TMP, "engram_small.pt")
+    if not os.path.exists(p):
+        rr, d = RangeRows(ck), {}
+        ty = {"F8_E4M3": torch.float8_e4m3fn, "F8_E8M0": torch.float8_e8m0fnu, "BF16": torch.bfloat16, "F32": torch.float32}
+        for L in layers:
+            for n in ("q_weight", "k_weight", "wkv.weight", "wkv.scale"):
+                k = f"layers.{L}.engram.{n}"
+                url, base, h = rr.header(ck.map[k]); a, b = h[k]["data_offsets"]
+                raw = b"".join(rr._req(url, base + o, base + min(o + (8 << 20), b)) for o in range(a, b, 8 << 20))
+                d[k] = torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(ty[h[k]["dtype"]]).view(h[k]["shape"])
+        torch.save(d, p)
+    small, raw0 = torch.load(p), ck.raw
+    ck.raw = lambda n: small[n] if n in small else raw0(n)
+
+
 def engram_forward(ck, M, args, L, h, rows):
     """Engram.forward with the rows already looked up; h [1, L, 4, D]."""
     p = f"layers.{L}.engram."
@@ -302,6 +319,7 @@ def main():
     eargs = type("E", (), dict(vars(args), engram_layer_ids=full["engram_layer_ids"], engram_num_embeddings=full["engram_num_embeddings"]))
     ck = Checkpoint(); _, seqs = sequences(a.len)
     eng = engram_tables(ck, M, eargs, ROOT, seqs)
+    patch_small_engram(ck, full["engram_layer_ids"])
     if a.engram_only:
         return
     m = run_main(M, args, ck, seqs, eng)

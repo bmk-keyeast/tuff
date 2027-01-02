@@ -37,16 +37,16 @@ for name, pcn, bw in (("attn.wq_a", 2, 16), ("attn.wq_b", 16, 2), ("attn.wkv", 2
     print(f"{name:10s} FP8 with one scale per matrix: SNR {d8.snr:.0f} dB", flush=True)
     ttnn.deallocate(d8.w)
     res[name] = r
-# wo_a: 8 groups of 4096 -> 1024; row g of x = group g; and wq_a + wkv (same x) in one op
+# wo_a: 8 groups of 4096 -> 1024; x[g] = group g's input; and wq_a + wkv (same x) in one op
 W = ck.get("layers.0.attn.wo_a.weight").view(8, 1024, 4096)
-x = torch.zeros(32, 4096); x[:8] = torch.randn(8, 4096); x = x.bfloat16().float(); X = tt(x, dev, mem=L1)
-want = torch.einsum("gk,gnk->gn", x[:8].double(), W.double()).reshape(1, -1)
+x = torch.zeros(1, 8, 32, 4096); x[0, :, :4] = torch.randn(8, 4, 4096); x = x.bfloat16().float(); X = tt(x, dev, mem=L1)
+want = torch.einsum("gtk,gnk->tgn", x[0, :, :4].double(), W.double()).reshape(4, -1)
 def report2(nm, d, X, want, rows):
     y = ttnn.to_torch(d(X)).double()
     t = time_trace(dev, lambda: d(X), iters=50) * 1e6
     res[nm] = dict(us=t, rel=((y[:rows] - want).norm() / want.norm()).item(), snr=d.snr, rest=y[rows:].abs().max().item())
     print(f"{nm:24s} {t:6.1f} us  rel err {res[nm]['rel']:.5f}  SNR {d.snr:.0f} dB  other rows max {res[nm]['rest']}", flush=True)
-report2("wo_a grouped", Fp8Dense(dev, ck, "layers.0.attn.wo_a.weight", groups=8), X, want, 1)
+report2("wo_a grouped", Fp8Dense(dev, ck, "layers.0.attn.wo_a.weight", groups=8), X, want, 4)
 x = torch.zeros(32, 5120); x[:4] = torch.randn(4, 5120); x = x.bfloat16().float(); X = tt(x, dev, mem=L1)
 nm = ["layers.0.attn.wq_a.weight", "layers.0.attn.wkv.weight"]
 report2("wq_a + wkv", Fp8Dense(dev, ck, nm), X, x[:4].double() @ torch.cat([ck.get(n) for n in nm]).double().t(), 4)

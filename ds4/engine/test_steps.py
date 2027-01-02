@@ -32,6 +32,8 @@ for p in sorted(steps):
     H = tile(pad_rows(d["h_in"][0, 0]), dev)
     PRE = tile(pad_rows(d["pre_in"][0, 0][None]), dev, ttnn.float32)
     Ho, pre = lay.forward(H, PRE)
+    if lay.native:
+        lay.set_pos(p + 1)
     got = ttnn.to_torch(Ho).float()[:4]
     want = d["h_out"][0, 0].float()
     c = pcc(got, want); worst = min(worst, c)

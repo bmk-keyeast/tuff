@@ -42,18 +42,23 @@ inline void rescale() {                            // L0-L2 and L4-L6 hold the F
 #endif
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0), NT = get_compile_time_arg_val(1), XT = get_compile_time_arg_val(2);
-    constexpr uint32_t B = get_compile_time_arg_val(3), S8 = get_compile_time_arg_val(4);
+    constexpr uint32_t B = get_compile_time_arg_val(3), S8 = get_compile_time_arg_val(4), OWNX = get_compile_time_arg_val(5);
     constexpr uint32_t cb_x = 0, cb_w = 1, cb_raw = 4, cb_dec = 5, cb_w8 = 7, cb_out = 16;
-    const uint32_t u0 = get_arg_val<uint32_t>(0), nu = get_arg_val<uint32_t>(1);
-    uint32_t slot = u0 / NT, col = u0 % NT, xoff = XT > KT ? (u0 / NT) * KT : 0;      // one x per slot, or one x for all
     constexpr uint32_t cb_first = S8 ? cb_dec : cb_w8;
     compute_kernel_hw_startup(cb_first, cb_x, cb_out);
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(fp4::lut_macro_init)));
+    cb_wait_front(8, 1);                              // the plan, from the reader
+    const uint32_t u0 = read_tile_value(8, 0, 0), nu = read_tile_value(8, 0, 1), used = read_tile_value(8, 0, 2);
+    cb_pop_front(8, 1);
+    auto phys = [&](uint32_t l) { return l < used ? l : S8 + l - used; };
+    uint32_t l = u0 / NT, col = u0 % NT, slot = phys(l), left = nu;
+    constexpr uint32_t xoff = 0;
     bool fp8_ready = false;
     auto next = [&]() {
+        --left;
         if (++col == NT) {
-            col = 0; ++slot;
-            if constexpr (XT > KT) xoff += KT;
+            col = 0; slot = phys(++l);
+            if (OWNX && left) { cb_wait_front(cb_x, KT); cb_pop_front(cb_x, KT); }      // the next slot's x
         }
     };
     for (uint32_t u = 0; u < nu; ++u) {
@@ -130,6 +135,5 @@ void kernel_main() {
         next();
         }
     }
-    cb_wait_front(cb_x, XT);
-    cb_pop_front(cb_x, XT);
+    if (!OWNX || nu) { cb_wait_front(cb_x, KT); cb_pop_front(cb_x, KT); }
 }
