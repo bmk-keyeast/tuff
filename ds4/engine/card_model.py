@@ -58,8 +58,8 @@ class Model:
             self.lay.append(l)
             if L % 8 == 7: log(f"  {L + 1} layers on the card, {time.time() - t0:.0f} s")
         self.norm = Norm(dev, [ck.raw("norm.weight").float()], T, pre=True); share(self.norm, "gather", sum(self.norm.nt)); self.head = Head(cfg, ck.raw("head.weight"), tokens=T) if head else None
-        raw = lambda w: ttnn.from_torch(torch.zeros(32, w).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)
-        self.raw = {"h": raw(D), **{L: raw(6144) for L in self.rows}}; self._h, self._r = torch.zeros(32, D).bfloat16(), torch.zeros(32, 6144).bfloat16()
+        self._in = torch.zeros(T, D + 6144 * len(self.rows)).bfloat16(); sp = torch.zeros(32, 32); sp[range(4 * T), [i // 4 for i in range(4 * T)]] = 1; self.spread = tile(sp, dev)      # row t -> its 4 streams
+        self.raw = ttnn.from_torch(self._in, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)      # a step's input, one tensor: row t = embedding, engram rows
         p = torch.zeros(1, 3, 32, 32); p[0, 0, range(T), [4 * t for t in range(T)]] = 1; self.pre0 = tile(p, dev)
         self.zero = tile(torch.zeros(32, 1024), dev, ttnn.float32); self.zring = ttnn.clone(self.lay[0].ring); self.tid = {}; self.draft = None
 
@@ -79,7 +79,9 @@ class Model:
             if s.owns and s.ratio > 1: ttnn.copy(s.next, s.state)
 
     def _input(self):
-        for k, dst in (("h", self.H[0]), *self.rows.items()): ttnn.copy(ttnn.to_layout(self.raw[k], ttnn.TILE_LAYOUT, memory_config=L1), dst)
+        x = ttnn.to_layout(self.raw, ttnn.TILE_LAYOUT, memory_config=L1); W = x.shape[-1]; x = ttnn.reshape(x, ttnn.Shape([32, W]), ttnn.Shape([32, W]))
+        ttnn.copy(ttnn.matmul(self.spread, ttnn.slice(x, (0, 0), (32, D), memory_config=L1), memory_config=L1, compute_kernel_config=self.cfg.ck_hifi, dtype=ttnn.bfloat16, core_grid=ttnn.CoreGrid(y=1, x=10)), self.H[0])
+        for i, r in enumerate(self.rows.values()): ttnn.copy(ttnn.slice(x, (0, D + 6144 * i), (32, D + 6144 * (i + 1)), memory_config=L1), r)
         ttnn.copy(self.pre0, self.PRE[0])
 
     def _head(self):
@@ -118,10 +120,10 @@ class Model:
         """A step's input: up to T tokens from position pos on (missing ones are repeated, want no experts, and nothing later sees them). rows {engram layer: [n, 6144] table rows of these
         tokens}. kept: how many tokens of the step before stay (default: all it was given). Row-major: the `input` trace turns it into tiles on the card."""
         to = lambda t, dst, dt=ttnn.bfloat16: ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT), dst)
-        n = len(tokens); at = [min(t, n - 1) for t in range(self.T)]; self._h[:4 * self.T] = self.embed[[tokens[i] for i in at]].repeat_interleave(4, 0); to(self._h, self.raw["h"])
+        n = len(tokens); at = [min(t, n - 1) for t in range(self.T)]; self._in[:, :D] = self.embed[[tokens[i] for i in at]]
         w = torch.zeros(1, 8, dtype=torch.int32); w[0, 0], w[0, 1], w[0, 2] = pos, self.kept if kept is None else kept, n; to(w, self.pos_t, ttnn.uint32); self.kept = n
-        for L, r in rows.items():
-            if L in self.rows: self._r[:self.T] = r[at] * 2.0 ** -XS; to(self._r, self.raw[L])
+        for i, L in enumerate(self.rows): self._in[:, D + 6144 * i:D + 6144 * (i + 1)] = rows[L][at] * 2.0 ** -XS
+        to(self._in, self.raw)
 
     def step(self, tokens, pos, rows, each=None, before=None, kept=None, again=False):
         """Layer by layer, loading what is missing. before(L), each(L): called before and after every layer. -> T next tokens (or None without a head)"""
@@ -140,8 +142,7 @@ class Model:
         """All traces in a row; the experts are checked at the end. -> (T next tokens, layers that missed one: then these are wrong, and step() with the same arguments, kept included, and again=True repeats it)"""
         self.put(tokens, pos, rows, kept); again or self._run("commit"); self._run("input")
         for L in range(self.n): self._run(L)
-        t = self.finish(); self.experts = [[e for e in l if e != NONE] for l in ttnn.to_torch(self.all)[0, 0, :, self.nk:2 * self.nk - 1].tolist()]
-        return t, [L for L, e in enumerate(self.experts) if self.pool.missing(L, e)]
+        t = self.finish(); self.experts, miss = self.pool.check(0, ttnn.to_torch(self.all)[0, 0, :, self.nk:2 * self.nk - 1]); return t, list(miss)
 
     def finish(self):
         """-> the next token after each of the step's T tokens"""

@@ -89,9 +89,9 @@ class DraftHead:
     markov matrix (bfp8) then runs B times over the whole list of tokens: row i reads token i of `toks`, its winner becomes token i + 1, so after B
     rounds every row has seen its right predecessor. No slicing or concatenating in between."""
 
-    def __init__(self, cfg, head, embed, markov, B=5):
-        """head: a Head; embed, markov [V, 256]"""
-        dev = cfg.dev; self.dev, self.h, self.B, self.V = dev, head, B, head.V; R = markov.shape[1]
+    def __init__(self, cfg, head, embed, markov, B=5, n=None):
+        """head: a Head; embed, markov [V, 256]; n: how many of the B drafts are wanted"""
+        dev = cfg.dev; self.n = n or B; self.dev, self.h, self.B, self.V = dev, head, B, head.V; R = markov.shape[1]
         self.w = upload_pages(dev, pack_bfp8(markov)); self.e = ttnn.from_torch(embed, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)
         self.g = _gemv(dev, R, self.V, 4, 4352, ttnn.MathFidelity.HiFi2, ("ADD_BASE", "1"))
         self.toks = ttnn.from_torch(torch.zeros(1, 16).int(), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1)        # token 0: the last accepted one
@@ -100,7 +100,7 @@ class DraftHead:
     def __call__(self, x):
         """x [32, 5120]: rows 0 .. B-1 the draft layers' normed output. Writes toks[1 .. B]."""
         h = self.h; T, K, P, w = h.T, h.K, h.P, h.write; h.T, h.K, h.P, h.write = self.B, 1, 1, True; base = h.rank(x)[2]; h.T, h.K, h.P, h.write = T, K, P, w
-        for _ in range(self.B):
+        for _ in range(self.n):
             e = ttnn.reshape(ttnn.embedding(self.toks, self.e, layout=ttnn.TILE_LAYOUT, memory_config=L1), ttnn.Shape([16, self.e.shape[-1]]), ttnn.Shape([32, self.e.shape[-1]]))
             _pick(self.dev, self.g, e, self.w, ttnn.bfloat8_b, 1088, self.toks, self.cut, self.B, 1, 1, base=base, shift=1)
         return self.toks

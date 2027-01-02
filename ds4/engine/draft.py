@@ -6,7 +6,6 @@ input, so they cost no further pass over the weights; rejected ones do not enter
 from types import SimpleNamespace as NS
 import torch
 import ttnn
-from expert_pool import NONE
 from hc_ops import L1, Norm
 from head_ops import DraftHead
 from layer import D, Layer, tile
@@ -30,8 +29,9 @@ class Renamed:
 class Drafter:
     B = 5
 
-    def __init__(self, m, M):
-        self.m, a, dev, ck, cfg, B, T = m, m.args, m.dev, m.ck, m.cfg, self.B, m.T; self.n0 = m.n; self.k = a.dspark_n_activated_experts; self.nk = B * self.k + 1
+    def __init__(self, m, M, n=None):
+        """n: drafts to name, at most 5 (default: as many as a step of the model can check)"""
+        self.n = n or max(1, m.T - 1); self.m, a, dev, ck, cfg, B, T = m, m.args, m.dev, m.ck, m.cfg, self.B, m.T; self.n0 = m.n; self.k = a.dspark_n_activated_experts; self.nk = B * self.k + 1
         fr = M.precompute_freqs_cis(a.rope_head_dim, a.max_seq_len, 0, a.rope_theta, a.rope_factor, a.beta_fast, a.beta_slow)
         u32 = lambda *s: ttnn.from_torch(torch.zeros(*s, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1)
         self.pos_t = u32(1, 8); self.H, self.PRE = tile(torch.zeros(32, D), dev), tile(torch.zeros(1, 3, 32, 32), dev)
@@ -49,18 +49,19 @@ class Drafter:
             for o, n, key in ((l.attn, "out", "out"), (l.attn, "table", ("table", False)), *((v, "gather", sum(v.nt)) for v in (*l.pre_norm.values(), l.qkv_norm))): m.share(o, n, key)
             self.lay.append(l); self.pick.append(p)
         self.zring = ttnn.clone(self.lay[0].ring); self.norm = Norm(dev, [ck.raw("mtp.2.norm.weight").float()], B, pre=True); m.share(self.norm, "gather", sum(self.norm.nt)); m.share(self.mnorm, "gather", sum(self.mnorm.nt))
-        self.head = DraftHead(cfg, m.head, ck.raw("mtp.2.markov_head.embed.weight").clone(), ck.raw("mtp.2.markov_head.head.weight").clone(), B)
+        self.head = DraftHead(cfg, m.head, ck.raw("mtp.2.markov_head.embed.weight").clone(), ck.raw("mtp.2.markov_head.head.weight").clone(), B, self.n)
         p = torch.zeros(1, 3, 32, 32); p[0, 0, range(B), [4 * t for t in range(B)]] = 1; self.pre0 = tile(p, dev)
         w = ck.raw("mtp.2.confidence_head.proj.weight").float().flatten(); self.etab = ck.raw("mtp.2.markov_head.embed.weight").float() @ w[D:]     # the token's share of the confidence: a table
         self.cw = tile(torch.nn.functional.pad(w[:D, None], (0, 31)), dev, ttnn.float32); self.conf = []
-        self.raw = ttnn.from_torch(torch.zeros(32, D).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        self._h = torch.zeros(32, D).bfloat16(); self._h[4:4 * B] = m.embed[a.dspark_noise_token_id]
+        self.raw = ttnn.from_torch(torch.zeros(1, D).bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)        # the last token's embedding
+        h = torch.zeros(32, D); h[4:4 * B] = m.embed[a.dspark_noise_token_id].float(); self.noise = tile(h, dev, mem=ttnn.DRAM_MEMORY_CONFIG); s = torch.zeros(32, 32); s[:4, 0] = 1; self.first = tile(s, dev)
 
     def tap(self, L, h):
         ttnn.copy(ttnn.matmul(self.avg, h, memory_config=L1, compute_kernel_config=self.m.cfg.ck_hifi, dtype=ttnn.bfloat16, core_grid=ttnn.CoreGrid(y=1, x=10)), self.mh[L])
 
     def _input(self):
-        ttnn.copy(ttnn.to_layout(self.raw, ttnn.TILE_LAYOUT, memory_config=L1), self.H); ttnn.copy(self.pre0, self.PRE)
+        x = ttnn.reshape(ttnn.to_layout(self.raw, ttnn.TILE_LAYOUT, memory_config=L1), ttnn.Shape([32, D]), ttnn.Shape([32, D])); ttnn.copy(self.pre0, self.PRE)
+        ttnn.copy(ttnn.add(self.noise, ttnn.matmul(self.first, x, memory_config=L1, compute_kernel_config=self.m.cfg.ck_hifi, dtype=ttnn.bfloat16, core_grid=ttnn.CoreGrid(y=1, x=10)), memory_config=L1), self.H)
         x = self.mnorm(self.proj(ttnn.concat([self.mh[L] for L in sorted(self.mh)], dim=-1, memory_config=L1)))
         self.main = ttnn.matmul(self.mv, x, memory_config=L1, compute_kernel_config=self.m.cfg.ck_hifi, dtype=ttnn.bfloat16, core_grid=ttnn.CoreGrid(y=1, x=10))
 
@@ -78,16 +79,16 @@ class Drafter:
         for l in self.lay: ttnn.copy(self.zring, l.ring)
 
     def experts(self):
-        return [[e for e in l if e != NONE] for l in ttnn.to_torch(self.all)[0, 0, :, self.nk:2 * self.nk - 1].tolist()]
+        return self.m.pool.check(self.n0, ttnn.to_torch(self.all)[0, 0, :, self.nk:2 * self.nk - 1])
 
     def __call__(self, token, pos, kept, load=True):
-        """After a main step at pos of which `kept` tokens stay, token being the next one: -> 5 drafts for what follows it; self.conf: DSpark's own probability that each is right if those before it are. Missing experts are loaded and the pass repeated."""
+        """After a main step at pos of which `kept` tokens stay, token being the next one: -> drafts for what follows it; self.conf: DSpark's own probability that each is right if those before it are. Missing experts are loaded and the pass repeated."""
         to = lambda t, dst, dt: ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT), dst)
-        self._h[:4] = self.m.embed[token]; to(self._h, self.raw, ttnn.bfloat16); w = torch.zeros(1, 8, dtype=torch.int32); w[0, 0], w[0, 1] = pos, kept; to(w, self.pos_t, ttnn.uint32)
+        to(self.m.embed[token:token + 1], self.raw, ttnn.bfloat16); w = torch.zeros(1, 8, dtype=torch.int32); w[0, 0], w[0, 1] = pos, kept; to(w, self.pos_t, ttnn.uint32)
         first = torch.zeros(1, 16, dtype=torch.int32); first[0, 0] = token; pool = self.m.pool
         while True:
-            to(first, self.head.toks, ttnn.uint32); self.m._run("draft", True); ex = self.experts(); miss = [(self.n0 + i, e) for i, l in enumerate(ex) for e in pool.missing(self.n0 + i, l)]
+            to(first, self.head.toks, ttnn.uint32); self.m._run("draft", True); ex, gone = self.experts(); miss = [(L, e) for L, l in gone.items() for e in l]
             if not miss or not load: break
             pool.load(miss)
-        for i, l in enumerate(ex): pool.touch(self.n0 + i, [e for e in l if not pool.missing(self.n0 + i, [e])])
-        d = ttnn.to_torch(self.head.toks).flatten()[1:1 + self.B].tolist(); self.conf = (ttnn.to_torch(self.clog)[0, 0, :self.B, 0].float() + self.etab[[token] + d[:-1]]).sigmoid().tolist(); return d
+        for i, l in enumerate(ex): pool.touch(self.n0 + i, [e for e in l if e not in gone.get(self.n0 + i, ())] if gone else l)
+        d = ttnn.to_torch(self.head.toks).flatten()[1:1 + self.n].tolist(); self.conf = (ttnn.to_torch(self.clog)[0, 0, :self.n, 0].float() + self.etab[[token] + d[:-1]]).sigmoid().tolist(); return d

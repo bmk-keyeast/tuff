@@ -19,7 +19,7 @@ def share(o, a, key):
     if key in kept: ttnn.deallocate(getattr(o, a)); setattr(o, a, kept[key])
     else: kept[key] = getattr(o, a)
 cfg = Cfg(dev); m = NS(args=args, dev=dev, ck=ck, cfg=cfg, T=T, n=40, pool=ExpertPool(dev, ck, 43, 384), embed=ck.raw("embed.weight").clone(), share=share, head=Head(cfg, ck.raw("head.weight"), tokens=T)); tid = {}
-m._run = lambda k, wait: ttnn.execute_trace(dev, tid[k], cq_id=0, blocking=wait); d = Drafter(m, MM); d._pass(); d.reset(); tid["draft"] = ttnn.begin_trace_capture(dev, cq_id=0); d._pass(); ttnn.end_trace_capture(dev, tid["draft"], cq_id=0); d.reset(); print("ready", flush=True)
+m._run = lambda k, wait: ttnn.execute_trace(dev, tid[k], cq_id=0, blocking=wait); d = Drafter(m, MM, 5); d._pass(); d.reset(); tid["draft"] = ttnn.begin_trace_capture(dev, cq_id=0); d._pass(); ttnn.end_trace_capture(dev, tid["draft"], cq_id=0); d.reset(); print("ready", flush=True)
 pos, same, first3, tot, errs, res = 0, 0, 0, 0, [], dict(text=text, T=T); torch.manual_seed(1); ei, si, hits, cerr = [], 0, [0, 0, 0], []
 for k in ([4, 1, 3, 2, 4, 4, 2] * N):
     k = min(k, T)
@@ -35,5 +35,5 @@ for k in ([4, 1, 3, 2, 4, 4, 2] * N):
     pos += k
 n = 30; t = time.perf_counter()
 for _ in range(n): m._run("draft", False)
-ttnn.synchronize_device(dev); us = (time.perf_counter() - t) / n * 1e6; q = torch.tensor(errs); res.update(passes=tot, drafts_same=same / (5 * tot), first3_same=first3 / tot, err_median=q.median().item(), err_first=errs[:5], err_last=errs[-5:], conf_error=dict(mean=sum(cerr) / len(cerr), max=max(cerr), n=len(cerr)), err_ideal_median=torch.tensor(ei).median().item(), same_as_ideal=si / (5 * tot), accepted_of_3=dict(zip(("card", "ideal", "aq"), (h / tot for h in hits))), us=us, positions=pos, loads=m.pool.loads, experts=sum(map(len, d.experts())) / 3)
+ttnn.synchronize_device(dev); us = (time.perf_counter() - t) / n * 1e6; q = torch.tensor(errs); res.update(passes=tot, drafts_same=same / (5 * tot), first3_same=first3 / tot, err_median=q.median().item(), err_first=errs[:5], err_last=errs[-5:], conf_error=dict(mean=sum(cerr) / len(cerr), max=max(cerr), n=len(cerr)), err_ideal_median=torch.tensor(ei).median().item(), same_as_ideal=si / (5 * tot), accepted_of_3=dict(zip(("card", "ideal", "aq"), (h / tot for h in hits))), us=us, positions=pos, loads=m.pool.loads, experts=sum(map(len, d.experts()[0])) / 3)
 print({k: v for k, v in res.items()}, flush=True); save(f"s57_draft_{text.replace(' ', '_')}.json", res); ttnn.close_device(dev)

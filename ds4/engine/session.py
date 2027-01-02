@@ -44,7 +44,7 @@ class Session:
         """Yields lists of new tokens (1 .. T at a time), up to n, the stop token included."""
         m, T, pick = self.m, self.m.T, pick or sampler(); ids, P = list(ids), len(ids); pos = len(self.past)
         if ids[:pos] != self.past or pos >= P: m.reset(); self.past, self.kept, self.busy, pos = [], None, True, 0
-        self.stats = s = dict(prompt=P, reused=pos, steps=0, drafts=0, accepted=0, loads=m.pool.loads); new, rate, self.drafts = 0, 2 / 60, []
+        self.stats = s = dict(prompt=P, reused=pos, done=pos, new=0, loaded=0, steps=0, drafts=0, accepted=0, loads=m.pool.loads); new, rate, self.drafts = 0, 2 / 60, []
         while new < n:
             gen = pos == len(ids) - 1; d = self.drafts[:how_many(m.draft.conf, self.cost, rate) if self.cost and self.drafts else T - 1] if gen else []
             toks = [ids[pos]] + d if gen else ids[pos:pos + T]; self._step(toks, pos, self.rows(ids[:pos] + toks, pos)); last = pos + len(toks) >= len(ids); k, out = len(toks), []
@@ -58,6 +58,6 @@ class Session:
                 s["steps"] += 1; s["drafts"] += len(d); s["accepted"] += len(out) - 1; out = out[:n - new]; k = min(k, max(len(out), 1)) if gen else k
             self.past = ids[:pos] + toks[:k]; ids = ids + out if out else ids; self.kept = k; new += len(out); nxt = ids[pos + k]
             if m.draft: self.drafts = m.draft(nxt, pos, k)
-            pos += k; s["loaded"] = m.pool.loads - s["loads"]
+            pos += k; s.update(done=pos, new=new, loaded=m.pool.loads - s["loads"])
             if out: yield out
             if out and out[-1] in stop: return

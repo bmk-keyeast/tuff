@@ -56,7 +56,7 @@ class Api(BaseHTTPRequestHandler):
     def _err(self, msg, code=400): self._json(dict(error=dict(message=msg, type="invalid_request_error")), code)
 
     def do_GET(self):
-        if self.path == "/health": return self._json(dict(status="ok", busy=self.lock.locked()))
+        if self.path == "/health": return self._json(dict(status="ok", busy=self.lock.locked(), last={k: v for k, v in self.eng[3]().items() if k != "loads"}))       # counts only, no text
         if self.path == "/v1/models": return self._json(dict(object="list", data=[dict(id=NAME, object="model", owned_by="local")]))
         self._err("not found", 404)
 
@@ -116,7 +116,7 @@ def serve(engine, host, port, max_ctx=2048):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8150); p.add_argument("--slots", type=int, default=1150); p.add_argument("--context", type=int, default=2048, help="tokens the caches hold"); p.add_argument("--remote-engram", action="store_true")
-    p.add_argument("--cost", type=lambda s: [float(v) for v in s.split(",")], default=None, help="ms of a step with 0,1,2,3 drafts"); a = p.parse_args()
+    p.add_argument("--cost", type=lambda s: [float(v) for v in s.split(",")], default=[41, 46, 51, 54], help="ms of a step with 0,1,2,3 drafts (S58)"); a = p.parse_args()
     if not a.remote_engram: sys.exit("no local engram tables: their rows would be fetched from the public checkpoint, which shows something of every text. Start with --remote-engram to accept that.")
     e = make_engine(a); s = serve(e, a.host, a.port, a.context); print(f"http://{a.host}:{a.port}/v1", flush=True)
     try: s.serve_forever()

@@ -198,6 +198,28 @@ The first 8 tokens of a code text give the same picture: 8 of 8 next tokens as `
 
 A text whose experts are all there runs at card speed. A new one does not: each token brings 24–240 experts the card has not seen, 19 MB each, at the speed of the disk.
 
+### Several tokens per step
+
+`engine/draft.py` runs DSpark's three draft layers after each step of the model, and the next step checks up to three of their drafts along with its own token.
+The draft layers read what enters layers 37–39, as in `model.py`. DSpark's own confidence decides how many drafts are worth the time. Measured on the card,
+every expert already there:
+
+| | |
+|---|---|
+| Step with 1 / 2 / 3 / 4 tokens | 41.2 / 46.1 / 50.9 / 53.8 ms, host included (6.0 / 8.6 / 11.1 / 12.9 distinct experts per layer) |
+| Draft pass | 4.3 ms on the card, 5.8 with the host's part |
+| 4 tokens per step against the reference | the same 12 of 12 (`aq`) and 11 of 12 (`ideal`) as one token at a time; rejected tokens leave no trace |
+| Draft layers against the reference | error 0.6–0.7 %; right drafts of 3: 2.04 on code (reference 2.04), 0.80 on Korean prose (reference 0.89), 55 passes each |
+| Generated text | the same as one token at a time (Korean, 9 tokens) |
+| Speed of that text | 38.4 tok/s in 4 steps; an earlier run of 23 tokens with always three drafts: 28.6 tok/s. Too short for an average: `accept.py` has the rates of 1257 tokens |
+
+These rates hold for steps that find every expert on the card. A new text does not: see above.
+
+### Server
+
+`server.py` speaks the OpenAI protocol (`/v1/chat/completions`, streamed or not, `/v1/completions`), one request at a time. The caches stay on the card, so the next turn of a chat
+pays for the added tokens alone. Context: 2048 tokens. No tools, no images.
+
 ## What is left
 
 1. A text longer than about 28 tokens wants more experts than one card and 49 GB of SSD cache hold; the rest comes from a hard disk. The other cards of the lab have to hold them.
@@ -231,7 +253,10 @@ python ds4/bench/s40_speculation.py                                             
 python ds4/accept.py --len 320                                                  # draft acceptance, whole model on the CPU
 python ds4/ref_text.py "korean prose" 16                                         # CPU reference of all 40 layers for the first tokens of a text
 python ds4/bench/s53_model.py "korean prose" 12                                 # the whole model on the card against it (FORCE=1: layer by layer)
-python ds4/generate.py "대한민국의 수도는" 12                                     # the card continues a text
+python ds4/bench/s56_multi_model.py "korean prose" 12 4 1150                     # the same with 4 tokens per step, some of them rejected
+python ds4/ref_draft.py 160 "korean prose" && python ds4/bench/s57_draft.py "korean prose" 160 4   # the draft layers against their reference
+CHECK=1 COST=41,46,51,54 python ds4/generate.py 10 "대한민국의 수도는"            # the card continues a text, with drafts and without
+python ds4/server.py --remote-engram                                            # http://127.0.0.1:8150/v1
 python ds4/docs/make_charts.py                                                  # these charts
 ```
 

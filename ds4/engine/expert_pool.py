@@ -100,6 +100,11 @@ class ExpertPool:
             return a
         return self.io.submit(get)
 
+    def check(self, first, picks):
+        """picks [layers, k] uint16: what the layers first, first + 1, .. picked (NONE: nothing). -> (the experts of each, {layer: those that are not here}) at array speed"""
+        p = picks.numpy().astype(np.int64); ok = p != NONE; at = np.where(ok, p, 0); bad = ok & (self.host[first + np.arange(len(p))[:, None], at] == NONE)
+        return [r[o].tolist() for r, o in zip(p, ok)], {first + int(i): p[i][bad[i]].tolist() for i in np.flatnonzero(bad.any(1))}
+
     def missing(self, L, experts):
         return [e for e in experts if self.host[L, e] == NONE]
 
