@@ -117,7 +117,7 @@ finish(ax, "alternatives.png", "ttnn alternatives measured on this card (first r
 
 # 4b. what one token costs beyond layer 0: every part of the model that has been timed on the card ------------------------------------
 s32, s36, s37 = load("s32_compressed_layer.json")["layer_us"], load("s36_head.json"), load("s37_source_layer.json")
-s41, s43 = load("s41_engram.json"), load("s43_head.json")
+s41, s43 = load("s41_engram.json"), load("s45_head.json")
 parts = [("window layer (0, 1)", LAYER, BLUE), ("compressed-attention layer (2-39)", s32, BLUE), ("  + index source (8 of them)", s37["index_source_us"], BLUE),
          ("  + KV and index source (4 of those)", s37["kv_and_index_source_us"], BLUE), ("  + engram lookup (layers 1, 14)", s41["layer 14"]["us"], BLUE),
          ("output head, bf16 read in full + argmax", s36["head bf16, block 2, HiFi2"]["us"] + s36["argmax of 1 row"]["us"], GRAY),

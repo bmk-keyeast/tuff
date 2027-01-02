@@ -280,7 +280,7 @@ def dspark(M, args, ck, seqs, main):
     B, win, rd = args.dspark_block_size, args.window_size, args.rope_head_dim
     emb, head = ck.raw("embed.weight"), ck.raw("head.weight").float()
     blks = [load_mtp(M, args, ck, i)[0] for i in range(args.n_mtp_layers)]
-    last = blks[-1]; out = {}
+    last = blks[-1]; out = {}; states = {}
     for k, ids in seqs.items():
         T = len(ids); P = T - 1                                       # start positions 1 .. T-2 (+1 is the input token)
         ps = torch.arange(1, P)
@@ -325,6 +325,8 @@ def dspark(M, args, ck, seqs, main):
                 conf.append(torch.sigmoid(torch.cat([x[:, i], e], -1) @ proj.t()).squeeze(-1))
                 cur = (lg[:, i] + e @ mh.t()).argmax(-1); dr.append(cur)
         out[k] = dict(ps=ps, drafts=torch.stack(dr, 1), conf=torch.stack(conf, 1))
+        states[k] = last.norm(x).float().clone()
+    torch.save(states, os.path.join(TMP, "draft_states.pt"))                     # what the head reads, for S47
     return out
 
 
@@ -359,7 +361,7 @@ def estimate(seqs, main, dr):
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--len", type=int, default=320); ap.add_argument("--engram-only", action="store_true")
+    ap = argparse.ArgumentParser(); ap.add_argument("--len", type=int, default=320); ap.add_argument("--engram-only", action="store_true"); ap.add_argument("--drafts-only", action="store_true")
     a = ap.parse_args()
     os.makedirs(TMP, exist_ok=True)
     torch.set_default_dtype(torch.float32); torch.set_num_threads(int(os.environ.get("DS4_THREADS", "20")))
@@ -368,6 +370,9 @@ def main():
     full = json.load(open(os.path.join(ROOT, "inference", "config.json")))
     eargs = type("E", (), dict(vars(args), engram_layer_ids=full["engram_layer_ids"], engram_num_embeddings=full["engram_num_embeddings"]))
     ck = Checkpoint(); _, seqs = sequences(a.len)
+    if a.drafts_only:                                  # the main pass is on disk
+        d = dspark(M, args, ck, seqs, torch.load(os.path.join(TMP, "main.pt"))); old = torch.load(os.path.join(TMP, "drafts.pt"))
+        print("same drafts as before:", all(torch.equal(d[k]["drafts"], old[k]["drafts"]) for k in d)); return
     eng = engram_tables(ck, M, eargs, ROOT, seqs)
     patch_small_engram(ck, full["engram_layer_ids"])
     if a.engram_only:

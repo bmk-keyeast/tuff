@@ -19,9 +19,9 @@ for T in (1, 2, 3, 4, 5):                                             # 6 tokens
     lay.share_experts(base); lay.far = dict(cache=cache, idx=rm(torch.stack([torch.arange(512) * 3 + t for t in range(T)]).to(torch.uint32), ttnn.uint32, L1)); lay.load_state(d["state"], P)
     H, PRE = torch.zeros(32, 5120), torch.zeros(32, 32)
     for t in range(T): H[4 * t:4 * t + 4] = d["h_in"][0, 0].float(); PRE[t, 4 * t:4 * t + 4] = d["pre_in"][0, 0].float()
-    H, PRE = tile(H, dev), tile(PRE, dev); used = 6 if T == 1 else round(need[f"T{T}"]["consecutive"]); route = lay.route_op
+    H, PRE = tile(H, dev), tile(PRE, dev); used = 6 if T == 1 else round(need[f"T{T}"]["consecutive"]); route = lay.gate_op
     fixed = ttnn.from_torch(torch.tensor(list(range(used)) + [0xFFFF] * (6 * T - used) + [0]).view(1, 1, 1, -1).int(), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=L1)
-    lay.route_op = lambda s, b: (fixed, route(s, b)[1])
+    lay.gate_op = lambda x: (fixed, route(x)[1])
     lay.forward(H, PRE); t = time_trace(dev, lambda: lay.forward(H, PRE), iters=30) * 1e6; res[f"T{T}"] = dict(us=t, experts=used)
     print(f"T={T}: {t:7.1f} us ({t / T:6.1f}/token), {used} distinct experts", flush=True)
     for w in (lay.wqkv, lay.wq_b, lay.wo_a, lay.wo_b): ttnn.deallocate(w.w)

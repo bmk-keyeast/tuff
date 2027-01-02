@@ -92,14 +92,13 @@ class HcWide:
         self.cores = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True)
 
     def _run(self, coef, pa, pb, U, V):
-        two, per = int(V is not None), self.n // 32 // self.nc
-        V = U if V is None else V
+        per = self.n // 32 // self.nc; V, two = (U, 0) if V is None else (V, V.shape[1] if len(V.shape) == 4 else 1)
         y = ttnn.allocate_tensor_on_device(ttnn.Shape([32, self.n]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, L1)
-        cbs = [_cb(0, ttnn.bfloat16, 2048, 1 + two, self.cores), _cb(1, ttnn.bfloat16, 2048, per * (1 + two), self.cores),
+        cbs = [_cb(0, ttnn.bfloat16, 2048, 1 + (two > 0), self.cores), _cb(1, ttnn.bfloat16, 2048, 2 * (1 + two), self.cores),
                _cb(16, ttnn.bfloat16, 2048, 2, self.cores)]
         rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(self.xy):
-            rr[c.x][c.y] = [coef.buffer_address(), U.buffer_address(), V.buffer_address(), i * per, per]
+            rr[c.x][c.y] = [coef.buffer_address(), U.buffer_address(), V.buffer_address(), i * per, per, self.n // 32]
             rw[c.x][c.y] = [y.buffer_address(), i * per, per]
             rc[c.x][c.y] = [per]
         ks = [_kern("hc_wide_reader.cpp", self.cores, [pa, pb, two] + acc(coef) + acc(U) + acc(V), rr, ttnn.ReaderConfigDescriptor()),
@@ -111,4 +110,28 @@ class HcWide:
         return self._run(coef, 0, 0, H, None)
 
     def post(self, X, H, coef):
+        """X [32, n], or [1, nk, 32, n]: the sum over the nk expert slots is formed here"""
         return self._run(coef, 2, 1, H, X)
+
+
+class Act:
+    """Between the experts' two products: silu(min(w1 x, lim)) * clamp(w3 x) * weight, one op for what took six (S48). h [1, nk, 32, 2 I] and
+    wk [1, nk, 32, 1] -> [1, nk, 32, I], rows 0..15 only (the GEMV behind it reads no others)."""
+
+    def __init__(self, dev, limit):
+        self.dev, self.lim = dev, bits(limit)
+        self.G = dev.compute_with_storage_grid_size()
+
+    def __call__(self, h, wk):
+        nk, NT = wk.shape[1], h.shape[-1] // 64; tot, G = nk * NT, self.G; nc = min(tot, G.x * G.y)
+        y = ttnn.allocate_tensor_on_device(ttnn.Shape([1, nk, 32, NT * 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.dev, L1)
+        cores = ttnn.num_cores_to_corerangeset(nc, G, row_wise=True); half, sl = ttnn.TileDescriptor(16, 32, False), (-(-tot // nc) + NT - 2) // NT + 1          # sl: most slots one core touches
+        cb = lambda i, n: ttnn.CBDescriptor(total_size=1024 * n, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=1024, tile=half)])
+        rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs(); u = 0
+        for i in range(nc):
+            x, yy = i % G.x, i // G.x; n = tot // nc + (i < tot % nc)
+            rr[x][yy], rw[x][yy], rc[x][yy] = [h.buffer_address(), wk.buffer_address(), u, n], [y.buffer_address(), u, n], [u, n]; u += n
+        ks = [_kern("act_reader.cpp", cores, [NT] + acc(h) + acc(wk), rr, ttnn.ReaderConfigDescriptor()), _kern("act_writer.cpp", cores, acc(y), rw, ttnn.WriterConfigDescriptor()),
+              _kern("act_compute.cpp", cores, [NT, self.lim], rc, _cfg())]
+        return ttnn.generic_op([h, wk, y], ttnn.ProgramDescriptor(kernels=ks, cbs=[cb(0, 16), cb(1, sl), _cb(2, ttnn.uint32, 512, sl, cores), cb(16, 4)], semaphores=[]))

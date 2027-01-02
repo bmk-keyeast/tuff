@@ -16,7 +16,7 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0), NT = get_compile_time_arg_val(1), XT = get_compile_time_arg_val(2);
     constexpr uint32_t OWNX = get_compile_time_arg_val(3), INFLIGHT = get_compile_time_arg_val(4), ROT = get_compile_time_arg_val(5), NS = get_compile_time_arg_val(6);
     constexpr uint32_t S8 = get_compile_time_arg_val(7), N8 = get_compile_time_arg_val(8);
-    constexpr uint32_t cb_x = 0, cb_w4 = 1, cb_hdr = 2, cb_idx = 3, cb_w8 = 7, PB = 4096, HDR = 512, CH = 8, XB = 1024;
+    constexpr uint32_t cb_x = 0, cb_w4 = 1, cb_hdr = 2, cb_idx = 3, cb_w8 = 7, HDR = 512, CH = 8, XB = 1024;
     constexpr auto ax = TensorAccessorArgs<9>();
     constexpr auto aw = TensorAccessorArgs<ax.next_compile_time_args_offset()>();
     constexpr auto ai = TensorAccessorArgs<aw.next_compile_time_args_offset()>();
@@ -73,16 +73,16 @@ void kernel_main() {
         cb_push_back(c, 1);
     }
     auto phys = [&](uint32_t l) { return l < used ? l : S8 + l - used; };
-    auto stream = [&]<uint32_t TP, uint32_t R>(const auto& sw, uint32_t unit, uint32_t cb) {     // one unit's KT tiles
+    auto stream = [&]<uint32_t TP, uint32_t R, uint32_t PB = 4096, bool HD = false>(const auto& sw, uint32_t unit, uint32_t cb) {     // one unit's KT tiles
         constexpr uint32_t KB = KT / TP;
         const uint32_t base = unit * KB;
         uint32_t rot = (unit >> 1) % R;              // page b of a unit is stored at (b + rot) % KB: spreads the DRAM banks
         for (uint32_t b = 0; b < KB;) {
             const uint32_t n = (KB - b) < INFLIGHT ? (KB - b) : INFLIGHT;      // pages in flight: half of the ring
-            while (!cb_pages_reservable_at_back(cb, TP * n) || (TP == 8 && !cb_pages_reservable_at_back(cb_hdr, n))) poll_x();
+            while (!cb_pages_reservable_at_back(cb, TP * n) || (HD && !cb_pages_reservable_at_back(cb_hdr, n))) poll_x();
             uint32_t wp = get_write_ptr(cb), hp = 0;
             const uint32_t we = get_local_cb_interface(cb).fifo_limit, ws = get_local_cb_interface(cb).fifo_size;
-            if constexpr (TP == 8) hp = get_write_ptr(cb_hdr);
+            if constexpr (HD) hp = get_write_ptr(cb_hdr);
             for (uint32_t i = 0; i < n; ++i, wp += PB) {
                 if (wp >= we) wp -= ws;
 #ifndef NO_DRAM
@@ -90,7 +90,7 @@ void kernel_main() {
                 if (TP == 4 && base + rot - pre_first < pre_n) a = get_noc_addr(pre_addr + (base + rot - pre_first) * PB);
                 else a = sw.get_noc_addr(base + rot);
                 noc_async_read(a, wp, PB);
-                if constexpr (TP == 8) {
+                if constexpr (HD) {
                     if (hp >= get_local_cb_interface(cb_hdr).fifo_limit) hp -= get_local_cb_interface(cb_hdr).fifo_size;
                     noc_async_read(a + PB, hp, HDR);
                     hp += HDR;
@@ -101,7 +101,7 @@ void kernel_main() {
             noc_async_read_barrier();
             for (uint32_t i = 0; i < n; ++i) {       // one by one: the ring wraps
                 cb_push_back(cb, TP);
-                if constexpr (TP == 8) cb_push_back(cb_hdr, 1);
+                if constexpr (HD) cb_push_back(cb_hdr, 1);
             }
             poll_x();
             b += n;
@@ -149,8 +149,12 @@ void kernel_main() {
     auto load_x = [&]() { if constexpr (OWNX) { arrived(l); cb_push_back(cb_x, KT); ++loaded; } };
     if (nu) load_x();
     for (uint32_t u = 0; u < nu; ++u) {
+#ifdef W8_BFP4                                           // the output head: native bfp4 tiles, 8 to a page (head_ops.py)
+        if (slot >= S8) stream.template operator()<8, 1, 4608>(sw8, (slot - S8) * NT + col, cb_w8);
+#else
         if (slot >= S8) stream.template operator()<4, 1>(sw8, (slot - S8) * NT + col, cb_w8);
-        else if constexpr (S8 > 0) stream.template operator()<8, ROT>(sw, ids[slot] * NT + col, cb_w4);
+#endif
+        else if constexpr (S8 > 0) stream.template operator()<8, ROT, 4096, true>(sw, ids[slot] * NT + col, cb_w4);
         if (++col == NT) {
             col = 0; slot = phys(++l);
             if (u + 1 < nu) load_x();

@@ -21,8 +21,8 @@ same code can be captured in a trace later.
 import math
 import torch
 import ttnn
-from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, Route, WindowAttention, XS
-from hc_ops import HcMix, HcWide
+from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages, GateRoute, WindowAttention, XS
+from hc_ops import Act, HcMix, HcWide
 
 L1 = ttnn.L1_MEMORY_CONFIG
 DR = ttnn.DRAM_MEMORY_CONFIG
@@ -202,7 +202,8 @@ class Layer:
 
     def make_moe_ops(self):
         dev, (c13, c2) = self.dev, self.scales
-        self.route_op = Route(dev, self.T, K, E, 1.5, xs=XS)
+        self.act = Act(dev, 10.0)
+        self.gate_op = GateRoute(dev, self.gate_w, self.gate_bias, self.T, K, 1.5, xs=XS)
         self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13, xs=XS)
         self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS)
 
@@ -227,7 +228,6 @@ class Layer:
         self.pos = pos
         if self.native:
             self.ring = self.attn.new_ring(win.float(), pos)
-            self.gate_bias_t = tile(self.gate_bias[None].expand(32, -1), self.dev, ttnn.float32)
             self.pos_t = ttnn.from_torch(torch.full((1, 8), pos, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                          device=self.dev, memory_config=L1)
             self.prime()
@@ -430,26 +430,20 @@ class Layer:
         w = ttnn.multiply(ttnn.divide(w, ttnn.sum(w, dim=-1, keepdim=True)), self.route_scale, dtype=ttnn.bfloat16)
         return idx, w
 
-    def experts(self, x, idx16, wk):
-        """Routed + shared experts in the checkpoint's formats. wk [1, nk, 32, 1]: weight of each token row in each slot."""
-        nk = idx16.shape[-1]
+    def experts(self, x, idx16, wk, slots=False):
+        """Routed + shared experts in the checkpoint's formats. wk [1, nk, 32, 1]: weight of each token row in each slot. slots: return [1, nk, 32, D],
+        for HcWide.post to sum."""
         h = self.op13(x, self.W13, idx16, self.sh13)
-        gt = ttnn.clamp(ttnn.slice(h, (0, 0, 0, 0), (1, nk, 32, I)), max=self.limit)
-        up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, nk, 32, 2 * I)), min=-self.limit, max=self.limit)
-        a = ttnn.multiply(ttnn.multiply(gt, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU]), wk)
-        y = self.op2(a, self.W2, idx16, self.sh2)
-        return ttnn.reshape(ttnn.sum(y, dim=1, keepdim=True), (32, D))
+        y = self.op2(self.act(h, wk), self.W2, idx16, self.sh2)
+        return y if slots else ttnn.reshape(ttnn.sum(y, dim=1, keepdim=True), (32, D))
 
-    def moe(self, x):
+    def moe(self, x, slots=False):
         st = None if self.native else self.step_tensors()
         # gate: direct GEMV, fp32 accumulate + fp32 output (S18: 113 -> 31 us vs the K-split)
         if self.native:
-            lg = ttnn.matmul(x, self.gate_w, program_config=self.pc["gate"], memory_config=L1, compute_kernel_config=self.cfg.ck_hifi,
-                             dtype=ttnn.float32)
-            scores = ttnn.sqrt(ttnn.softplus(lg, beta=1.0, threshold=20.0))
-            idx16, wk = self.route_op(scores, ttnn.add(scores, self.gate_bias_t))
+            idx16, wk = self.gate_op(x)
             self._last_idx = idx16
-            return self.experts(x, idx16, wk)
+            return self.experts(x, idx16, wk, slots)
         logits = ttnn.slice(ttnn.matmul(x, self.gate_w, program_config=self.pc["gate"], memory_config=L1,
                                         compute_kernel_config=self.cfg.ck_hifi, dtype=ttnn.float32), (0, 0), (1, E))
         scores = ttnn.sqrt(ttnn.softplus(logits, beta=1.0, threshold=20.0))
@@ -506,7 +500,7 @@ class Layer:
             pre = ttnn.typecast(pre, ttnn.bfloat16)
         for s, norm, sub in (("attn", self.attn_norm, self.attention), ("ffn", self.ffn_norm, self.moe)):
             coef = self.hc[s](H, self.carry(s))
-            X = sub(self.rms(self.hcw.pre(H, pre), norm))
+            x = self.rms(self.hcw.pre(H, pre), norm); X = sub(x, slots=True) if s == "ffn" else sub(x)
             H, pre = self.hcw.post(X, H, coef), coef
         return H, pre
 

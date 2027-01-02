@@ -218,6 +218,46 @@ class Route:
         return idx, w
 
 
+class GateRoute:
+    """Router in one op (S48): score = sqrt(softplus(x @ W)), exact fp32 top-K of score + bias, weights and expert list as Route makes them. One core per 32
+    experts: streams its column of the bf16 weights, keeps its K best; one more core merges. Was a matmul, three eltwise ops and Route."""
+
+    def __init__(self, dev, w, bias, tokens, k, scale, xs=0):
+        """w [D, E] (float, divided by x's shift), bias [E]"""
+        up = lambda t, dt: ttnn.from_torch(t.float(), dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.dev, self.T, self.K, self.KT, self.E, self.NE, self.nk = dev, tokens, k, w.shape[0] // 32, w.shape[1], w.shape[1] // 32, tokens * k + 1
+        self.w = w if isinstance(w, ttnn.Tensor) else up(w, ttnn.bfloat16); self.b = up(bias[None].expand(32, -1), ttnn.float32)
+        self.scale, self.one = struct.unpack("<I", struct.pack("<f", scale * 2.0 ** -xs))[0], (127 - xs) << 7
+        G = dev.compute_with_storage_grid_size(); self.G = G
+        self.workers = ttnn.num_cores_to_corerangeset(self.NE, G, row_wise=True); self.all = ttnn.num_cores_to_corerangeset(self.NE + 1, G, row_wise=True)
+        r = ttnn.CoreCoord(self.NE % G.x, self.NE // G.x); self.root, self.rset, self.BUSY = r, ttnn.CoreRangeSet({ttnn.CoreRange(r, r)}), self.NE + 1
+
+    def __call__(self, x, extra=()):
+        """x [32, D] bf16 L1 -> idx [1, 1, 1, nk] uint16 row-major, w [1, nk, 32, 1] bf16 tiles."""
+        al = lambda shape, dt, lay: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, lay, self.dev, ttnn.L1_MEMORY_CONFIG)
+        idx, w = al([1, 1, 1, self.nk], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args()); T, K, page = self.T, self.K, idx.buffer_aligned_page_size(); up = lambda n: (n + 63) // 64 * 64
+        half = ttnn.TileDescriptor(16, 32, False)
+        def cb(i, fmt, size, n, tile=None):
+            f = dict(tile=tile) if tile else {}
+            return ttnn.CBDescriptor(total_size=size * n, core_ranges=self.all, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=fmt, page_size=size, **f)])
+        cbs = [cb(0, ttnn.bfloat16, 1024, 16, half), cb(1, ttnn.bfloat16, 2048, 48), cb(2, ttnn.float32, 4096, 1), cb(16, ttnn.float32, 2048, 2, half),
+               cb(3, ttnn.uint32, up(T * K * 12), 1), cb(4, ttnn.uint32, up(self.NE * ((T * K * 12 + 15) // 16 * 16)), 1)]
+        rr, rw, rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs(); v = self.dev.worker_core_from_logical_core(self.root)
+        for c in range(self.NE):
+            i, j = c % self.G.x, c // self.G.x
+            rr[i][j], rw[i][j] = [self.w.buffer_address(), self.b.buffer_address(), c], [x.buffer_address(), c, v.x, v.y]
+        rt[self.root.x][self.root.y] = [0, 0, idx.buffer_address(), w.buffer_address(), self.scale]
+        kern = lambda f, cores, ct, rt, cfg, d=(): ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg, defines=list(d), compiler_include_paths=[KDIR])
+        cc = ttnn.ComputeConfigDescriptor(); cc.math_fidelity = ttnn.MathFidelity.HiFi3; cc.fp32_dest_acc_en = True; cc.math_approx_mode = False
+        m = [ttnn.UnpackToDestMode.Default] * 64; m[2] = ttnn.UnpackToDestMode.UnpackToDestFp32; cc.unpack_to_dest_mode = m
+        ks = [kern("gate_reader.cpp", self.workers, [self.KT, self.NE] + acc(self.w) + acc(self.b), rr, ttnn.ReaderConfigDescriptor()),
+              kern("gate_writer.cpp", self.workers, [self.KT, T, K] + acc(x), rw, ttnn.WriterConfigDescriptor()), kern("gate_compute.cpp", self.workers, [self.KT], ttnn.RuntimeArgs(), cc),
+              kern("route.cpp", self.rset, [T, K, self.E, page, self.one] + acc(x) + acc(x) + acc(idx) + acc(w), rt, ttnn.ReaderConfigDescriptor(), [("LISTS", "1")])]
+        ttnn.generic_op([x, self.w, self.b, idx, w], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=self.all, initial_value=0) for i in (0,)]))
+        return idx, w
+
+
 class Fp8Dense:
     """A dense FP8 weight (or several with the same input, stacked along `out`; or a grouped one: x [1, groups, 32, k]) with its op."""
 
