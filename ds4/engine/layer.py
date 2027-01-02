@@ -106,7 +106,7 @@ class Layer:
         p = f"layers.{L}."
         g = lambda n: ck.get(p + n)
         self.ratio = ref_blk.attn.compress_ratio
-        assert self.ratio == 0, "draft: window-only layers first"
+        assert self.ratio == 0 or dense_fmt == "fp8", "compressed layers: native path only"
         # --- hyper-connections
         self.hc = {}
         self.native = dense_fmt == "fp8"      # native formats + the fused ops of S21-S24
@@ -127,7 +127,9 @@ class Layer:
             a = f"layers.{L}.attn."
             self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"])       # same input: one op
             self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=tokens)     # writes [tokens * NH, HD]
-            self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size)
+            self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size,
+                                        far=4 if self.ratio else 0)           # + 512 rows of the compressed KV cache (S30)
+            self.far = {}                     # compressed layers: cache=, idx= (device tensors owned by the source layers)
             self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG)
             self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight")
             if self.pf is not None:
@@ -358,7 +360,7 @@ class Layer:
         qkv = self.wqkv(x)
         q = self.wq_b(self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm))
         kv = self.rms(ttnn.slice(qkv, (0, QR), (32, QR + HD)), self.kv_norm)
-        return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t, self.carry("wo_b"))))
+        return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t, self.carry("wo_b"), **self.far)))
 
     def attention(self, x):
         if self.native:

@@ -13,7 +13,7 @@ rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L
 d = rec["decode"][L]; P = rec["prefill"]
 torch.set_default_dtype(torch.float32)
 M = R.import_reference(); args = R.make_args(M); ck = Checkpoint()
-blk = R.load_block(M, args, ck, L)
+blk = R.load_block(M, args, ck, L, experts=False)
 dev = ttnn.open_device(device_id=0, trace_region_size=512 << 20, l1_small_size=32768)
 dev.enable_program_cache()
 cfg = Cfg(dev)

@@ -9,7 +9,7 @@ from layer import Cfg, Layer, tile
 from native_ops import Prefetch
 rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L0_p120_s12_noaq.pt"), weights_only=False)
 L, P = rec["layers"][0], rec["prefill"]; torch.set_default_dtype(torch.float32)
-M = R.import_reference(); args = R.make_args(M); ck = Checkpoint(); blk = R.load_block(M, args, ck, L)
+M = R.import_reference(); args = R.make_args(M); ck = Checkpoint(); blk = R.load_block(M, args, ck, L, experts=False)
 steps = {P: rec["decode"][L]}; steps.update({p: v[L] for p, v in rec["steps"].items()})
 dev = open_dev(); cfg = Cfg(dev); res = {}; base = None; pf = None if "noprefetch" in sys.argv else Prefetch(dev)
 pcc = lambda a, b: torch.corrcoef(torch.stack([a.flatten().float(), b.flatten().float()]))[0, 1].item()

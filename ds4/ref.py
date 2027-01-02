@@ -150,11 +150,14 @@ def make_args(M, max_seq_len=4096):
     return M.ModelArgs(**cfg)
 
 
-def load_block(M, args, ck, L):
+def load_block(M, args, ck, L, experts=True):
+    """experts=False: the routed experts stay without data (7 GB less to read; enough for everything but ffn.forward)."""
     with torch.device("meta"):
         blk = M.Block(L, args, None)
     pre = f"layers.{L}."
     for n, p in list(blk.named_parameters()):
+        if not experts and ".experts." in n:
+            continue
         t = ck.raw(pre + n)
         if p.dtype == torch.float4_e2m1fn_x2:
             t = t.view(torch.uint8).view(torch.float4_e2m1fn_x2)

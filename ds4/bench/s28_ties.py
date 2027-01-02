@@ -7,7 +7,7 @@ import ref as R
 from layer import Cfg, Layer, tile
 rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L0_p120_s12_noaq.pt"), weights_only=False)
 L, P = 0, rec["prefill"]; torch.set_default_dtype(torch.float32)
-R_ = R.import_reference(); args = R.make_args(R_); ck = Checkpoint(); blk = R.load_block(R_, args, ck, L)
+R_ = R.import_reference(); args = R.make_args(R_); ck = Checkpoint(); blk = R.load_block(R_, args, ck, L, experts=False)
 steps = {P: rec["decode"][L]}; steps.update({p: v[L] for p, v in rec["steps"].items()})
 bias = ck.get("layers.0.ffn.gate.bias").float(); gw = ck.get("layers.0.ffn.gate.weight").float()
 dev = open_dev(); cfg = Cfg(dev); lay = Layer(cfg, ck, L, blk, expert_fmt="fp4", dense_fmt="fp8"); lay.load_state(rec["decode"][L]["state"], P); res = {}

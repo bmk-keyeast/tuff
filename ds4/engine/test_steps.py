@@ -17,7 +17,7 @@ rec = torch.load(path, weights_only=False)
 L = rec["layers"][0]; P = rec["prefill"]
 torch.set_default_dtype(torch.float32)
 M = R.import_reference(); args = R.make_args(M); ck = Checkpoint()
-blk = R.load_block(M, args, ck, L)
+blk = R.load_block(M, args, ck, L, experts=False)
 dev = ttnn.open_device(device_id=0, trace_region_size=64 << 20, l1_small_size=32768)
 cfg = Cfg(dev)
 lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, dense_fmt="fp8" if fmt == "fp4" else ttnn.bfloat8_b, prefetch=Prefetch(dev) if "prefetch" in sys.argv else None)
