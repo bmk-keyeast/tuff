@@ -8,7 +8,7 @@ from common import time_trace, save
 
 L = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 fname = sys.argv[2] if len(sys.argv) > 2 else "bfp8"
-fmt = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fname]
+fmt = {"fp4": "fp4", "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[fname]
 rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L0_2_3_p200.pt"), weights_only=False)
 d = rec["decode"][L]; P = rec["prefill"]
 torch.set_default_dtype(torch.float32)
@@ -18,7 +18,7 @@ dev = ttnn.open_device(device_id=0, trace_region_size=512 << 20, l1_small_size=3
 dev.enable_program_cache()
 cfg = Cfg(dev)
 l1w = tuple(a for a in (sys.argv[sys.argv.index("--l1") + 1].split(",") if "--l1" in sys.argv else ()))
-lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, dense_fmt=ttnn.bfloat8_b, l1_weights=l1w)
+lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, dense_fmt="fp8" if fmt == "fp4" else ttnn.bfloat8_b, l1_weights=l1w)
 lay.load_state(d["state"], P)
 H = tile(pad_rows(d["h_in"][0, 0]), dev)
 PRE = tile(pad_rows(d["pre_in"][0, 0][None]), dev, ttnn.float32)

@@ -1,0 +1,135 @@
+// GEMV on the checkpoint's own number formats. A unit is one output tile: y[col] = sum_k x[k] @ W[slot][k], W's tiles kept
+// in the checkpoint's [out, in] order and transposed on unpack. The format is chosen per slot:
+//   slot <  S8: FP4. KT packed tiles are decoded to bfp8 in L1 (fp4_lut.h), then multiplied. (An exponent group of 16
+//               lies inside one FP4 scale group of 32, so bfp8 holds the values exactly.)
+//   slot >= S8: FP8 (e4m3), read by the unpacker as it is. e4m3 enters srcA with a 5-bit exponent (bias 15), x srcB with
+//               an 8-bit one (bias 127): products come out times 2^112, and the finished tile is multiplied once by
+//               SCALE_BF16 = 2^-112 * (the matrix's common scale).
+// LoFi uses 5 significant bits of srcA; FP4 has 2 and e4m3 has 4, so the weights enter the product exactly.
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "fp4_lut.h"
+#ifdef TRISC_UNPACK
+inline void force_exp(uint32_t on) {   // on: unpacker 0 uses exponent 127 for every group and expects no exponent section
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::UNPACK);
+    cfg_reg_rmw_tensix<UNP0_FORCED_SHARED_EXP_shared_exp_RMW>(127);
+    cfg_reg_rmw_tensix<THCON_SEC0_REG2_Force_shared_exp_RMW>(on);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+}
+#endif
+#if defined(TRISC_MATH) && defined(SCALE_BF16)
+template <uint32_t A>
+inline void rescale_body() {                       // rows 0..15 (faces 0 and 1) of DEST tile 0
+    TTI_SFPLOAD(p_sfpu::LREG0, 3, ADDR_MOD_7, A);
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+    TTI_SFPNOP;
+    TTI_SFPSTORE(p_sfpu::LREG0, 3, ADDR_MOD_7, A);
+    if constexpr (A + 2 < 32) rescale_body<A + 2>();
+}
+inline void rescale() {                            // L0-L2 and L4-L6 hold the FP4 table: only L0 is saved
+    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG7, 0);
+    TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_FLOATB, SCALE_BF16);
+    rescale_body<0>();
+    TTI_SFPMOV(0, p_sfpu::LREG7, p_sfpu::LREG0, 0);
+}
+#endif
+void kernel_main() {
+    constexpr uint32_t KT = get_compile_time_arg_val(0), NT = get_compile_time_arg_val(1), XT = get_compile_time_arg_val(2);
+    constexpr uint32_t B = get_compile_time_arg_val(3), S8 = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_x = 0, cb_w = 1, cb_raw = 4, cb_dec = 5, cb_w8 = 7, cb_out = 16;
+    const uint32_t u0 = get_arg_val<uint32_t>(0), nu = get_arg_val<uint32_t>(1);
+    uint32_t slot = u0 / NT, col = u0 % NT, xoff = XT > KT ? (u0 / NT) * KT : 0;      // one x per slot, or one x for all
+    constexpr uint32_t cb_first = S8 ? cb_dec : cb_w8;
+    compute_kernel_hw_startup(cb_first, cb_x, cb_out);
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::gelu_tanh>(fp4::lut_macro_init)));
+    bool fp8_ready = false;
+    auto next = [&]() {
+        if (++col == NT) {
+            col = 0; ++slot;
+            if constexpr (XT > KT) xoff += KT;
+        }
+    };
+    for (uint32_t u = 0; u < nu; ++u) {
+#ifdef SCALE_BF16
+        if (slot >= S8) {                            // FP8 slots come last: set up once
+            if (!fp8_ready) {
+                if constexpr (S8 > 0) {
+                    reconfig_full_operand(cb_w8, cb_x);
+                    pack_reconfig_data_format(cb_out);
+                    pack_init(cb_out);
+                }
+                matmul_init(cb_x, cb_w8, 1);
+                fp8_ready = true;
+            }
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < KT; k += 4) {
+                cb_wait_front(cb_x, xoff + k + 4);
+                cb_wait_front(cb_w8, 4);
+                for (uint32_t i = 0; i < 4; ++i) matmul_tiles(cb_x, cb_w8, xoff + k + i, i, 0);
+                cb_pop_front(cb_w8, 4);
+            }
+            MATH((_llk_math_eltwise_unary_sfpu_params_(rescale, 0, VectorMode::RC_custom)));
+            tile_regs_commit();
+            cb_reserve_back(cb_out, 1);
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            tile_regs_release();
+            cb_push_back(cb_out, 1);
+            next();
+            continue;
+        }
+#endif
+        if constexpr (S8 > 0) {
+        // --- decode
+        reconfig_full_operand_srca(cb_w);
+        pack_reconfig_data_format(cb_raw);
+        pack_init(cb_raw);                           // 4 faces
+        copy_init(cb_w);
+        UNPACK((force_exp(1)));
+        for (uint32_t k = 0; k < KT; k += B) {
+            cb_wait_front(cb_w, B);
+            cb_reserve_back(cb_raw, B);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < B; ++i) copy_tile(cb_w, i, i);
+#ifndef NO_LUT
+            MATH((_llk_math_eltwise_unary_sfpu_params_(fp4::lut_macro_body<B>, 0, VectorMode::RC_custom)));
+#endif
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < B; ++i) pack_tile(i, cb_raw);
+            tile_regs_release();
+            cb_push_back(cb_raw, B);
+            cb_pop_front(cb_w, B);
+        }
+        UNPACK((force_exp(0)));
+        // --- matmul
+        reconfig_full_operand(cb_dec, cb_x);         // srcA = in1 (weights), srcB = in0 (x, 2 faces): format and geometry
+        pack_reconfig_data_format(cb_out);
+        pack_init(cb_out);                           // 2 faces
+        matmul_init(cb_x, cb_dec, 1);
+        cb_wait_front(cb_x, xoff + KT);
+        cb_wait_front(cb_dec, KT);
+        cb_reserve_back(cb_out, 1);
+        tile_regs_acquire();
+#ifndef NO_MM
+        for (uint32_t k = 0; k < KT; ++k) matmul_tiles(cb_x, cb_dec, xoff + k, k, 0);
+#endif
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_out);
+        tile_regs_release();
+        cb_push_back(cb_out, 1);
+        cb_pop_front(cb_dec, KT);
+        next();
+        }
+    }
+    cb_wait_front(cb_x, XT);
+    cb_pop_front(cb_x, XT);
+}

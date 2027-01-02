@@ -21,6 +21,7 @@ same code can be captured in a trace later.
 import math
 import torch
 import ttnn
+from native_ops import upload_fp4, NativeGemv, Fp8Dense, fp8_common_scale, pack_fp8, upload_pages
 
 L1 = ttnn.L1_MEMORY_CONFIG
 DR = ttnn.DRAM_MEMORY_CONFIG
@@ -113,14 +114,22 @@ class Layer:
         self.attn_norm = _Norm(cfg, g("attn_norm.weight"), 10)
         self.ffn_norm = _Norm(cfg, g("ffn_norm.weight"), 10)
         # --- attention
-        self.wq_a = tile(g("attn.wq_a.weight").t(), dev, dense_fmt, DR)
         self.q_norm = _Norm(cfg, g("attn.q_norm.weight"), 10)
-        self.wq_b = tile(g("attn.wq_b.weight").t(), dev, dense_fmt, DR)
-        self.wkv = tile(g("attn.wkv.weight").t(), dev, dense_fmt, DR)
         self.kv_norm = _Norm(cfg, g("attn.kv_norm.weight"), 8)
-        woa = g("attn.wo_a.weight").view(OG, OR_, NH * HD // OG)     # [8, 1024, 4096]
-        self.wo_a = tile(woa.transpose(1, 2).unsqueeze(0), dev, dense_fmt, DR)   # [1, 8, 4096, 1024]
-        self.wo_b = tile(g("attn.wo_b.weight").t(), dev, dense_fmt, DR)
+        self.native = dense_fmt == "fp8"
+        if self.native:                       # the checkpoint's own FP8, multiplied as it is (S22)
+            a = f"layers.{L}.attn."
+            self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"])       # same input: one op
+            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight")
+            self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG)
+            self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight")
+        else:
+            self.wq_a = tile(g("attn.wq_a.weight").t(), dev, dense_fmt, DR)
+            self.wq_b = tile(g("attn.wq_b.weight").t(), dev, dense_fmt, DR)
+            self.wkv = tile(g("attn.wkv.weight").t(), dev, dense_fmt, DR)
+            woa = g("attn.wo_a.weight").view(OG, OR_, NH * HD // OG)     # [8, 1024, 4096]
+            self.wo_a = tile(woa.transpose(1, 2).unsqueeze(0), dev, dense_fmt, DR)   # [1, 8, 4096, 1024]
+            self.wo_b = tile(g("attn.wo_b.weight").t(), dev, dense_fmt, DR)
         self.sink = g("attn.attn_sink")                               # [64]
         C, S, J = rope_tables(ref_blk.attn.freqs_cis)
         self.J_host = J
@@ -133,8 +142,8 @@ class Layer:
         self.gate_bias = g("ffn.gate.bias")
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
-        self.shared_in_sparse = expert_fmt == ttnn.bfloat8_b
-        self._get = g
+        self.shared_in_sparse = expert_fmt in (ttnn.bfloat8_b, "fp4")
+        self._get, self._ck = g, ck
         if load_experts:
             self.upload_experts()
         self._after_experts(g, dense_fmt)
@@ -162,6 +171,17 @@ class Layer:
         """Routed experts as one [1, n(+1), k, m] stack each for W13 and W2. With bfp8 experts the shared expert is
         stacked as expert n and run as a 7th routed expert of weight 1 (S13/S14: saves its two GEMVs and 6 ops)."""
         g, dev, expert_fmt, n = self._get, self.dev, self.expert_fmt, self.n_experts
+        if expert_fmt == "fp4":          # the checkpoint's own 4 bits, decoded by the op that multiplies them (S20/S21)
+            parts = lambda e, w: self._ck.fp4_parts(f"layers.{self.L}.ffn.experts.{e}.{w}.weight")
+            self.W13 = upload_fp4(dev, lambda e: tuple(torch.cat(t) for t in zip(parts(e, "w1"), parts(e, "w3"))), n)
+            self.W2 = upload_fp4(dev, lambda e: parts(e, "w2"), n)
+            sh = f"layers.{self.L}.ffn.shared_experts."          # the FP8 shared expert is the op's 7th slot
+            s13, c13, _ = fp8_common_scale(self._ck, [sh + "w1.weight", sh + "w3.weight"])
+            s2, c2, _ = fp8_common_scale(self._ck, sh + "w2.weight")
+            self.sh13, self.sh2 = upload_pages(dev, pack_fp8(s13)), upload_pages(dev, pack_fp8(s2))
+            self.op13 = NativeGemv(dev, D, 2 * I, n4=K, n8=1, scale=c13)
+            self.op2 = NativeGemv(dev, I, D, n4=K, n8=1, scale=c2, per_slot_x=True)
+            return
         name = lambda e, w: f"ffn.experts.{e}.{w}.weight" if e < n else f"ffn.shared_experts.{w}.weight"
         tot = n + self.shared_in_sparse
         self.W13 = _upload_experts(dev, lambda e: torch.cat([g(name(e, "w1")), g(name(e, "w3"))], 0).t(), tot, expert_fmt)
@@ -282,11 +302,16 @@ class Layer:
         st = self.step_tensors()
         p = self.pos
         Rq, Rk, Ri = st["rope"]
-        qr = self.rms(self.mm(x, self.wq_a, self.pc["wq_a"]), self.q_norm)
-        q = self.mm(qr, self.wq_b, self.pc["wq_b"])                   # [32(1), 32768]
+        if self.native:
+            qkv = self.wqkv(x)
+            qa, kv = ttnn.slice(qkv, (0, 0), (32, QR)), ttnn.slice(qkv, (0, QR), (32, QR + HD))
+        else:
+            qa, kv = self.mm(x, self.wq_a, self.pc["wq_a"]), self.mm(x, self.wkv, self.pc["wkv"])
+        qr = self.rms(qa, self.q_norm)
+        q = self.wq_b(qr) if self.native else self.mm(qr, self.wq_b, self.pc["wq_b"])                   # [32(1), 32768]
         q = ttnn.reshape(ttnn.slice(q, (0, 0), (1, NH * HD)), (NH, HD))
         q = self.rope(q, Rq)
-        kv = self.rms(self.mm(x, self.wkv, self.pc["wkv"]), self.kv_norm)
+        kv = self.rms(kv, self.kv_norm)
         kv = self.rope(kv, Rk)                                       # row 0 = this position's KV
         # window ring: row 0 of kv -> slot pos % 128, position read from a device tensor (trace-safe, S14: 82 -> 12 us)
         kvs = ttnn.to_memory_config(ttnn.reshape(kv, (1, 1, 32, HD)), st["kv_shard"])
@@ -300,6 +325,8 @@ class Layer:
         V = Kx
         o = self.mm(prob, V, ck=self.cfg.ck_hifi)                      # [64, 512]
         o = self.rope(o, Ri)
+        if self.native:                                                # row g = group g's 8 heads
+            return self.wo_b(self.wo_a(ttnn.reshape(o, (1, 1, OG, NH // OG * HD))))
         og = ttnn.reshape(o, (1, OG, 1, NH // OG * HD))                # [1, 8, 1, 4096]
         og = ttnn.pad(og, [(0, 0), (0, 0), (0, 31), (0, 0)], 0.0)
         y = ttnn.sparse_matmul(og, self.wo_a, sparsity=self._const["sp8"], indices=self._const["idx8"],
@@ -354,7 +381,8 @@ class Layer:
             wk = ttnn.concat([wk, st["one_w"]], dim=1)
             nk = K + 1
         x4 = ttnn.reshape(x, (1, 1, 32, D))
-        h = ttnn.sparse_matmul(x4, self.W13, sparsity=st["sp"], indices=idx16, program_config=self.pc13,
+        fp4 = self.expert_fmt == "fp4"
+        h = self.op13(x, self.W13, idx16, self.sh13) if fp4 else ttnn.sparse_matmul(x4, self.W13, sparsity=st["sp"], indices=idx16, program_config=self.pc13,
                                is_input_a_sparse=False, is_input_b_sparse=True, memory_config=L1,
                                compute_kernel_config=self.cfg.ck_lofi)
         h = ttnn.reshape(h, (1, nk, 32, 2 * I))
@@ -362,7 +390,7 @@ class Layer:
         up = ttnn.clamp(ttnn.slice(h, (0, 0, 0, I), (1, nk, 32, 2 * I)), min=-self.limit, max=self.limit)
         a = ttnn.multiply(gt, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])    # silu fused (S18)
         a = ttnn.multiply(a, ttnn.to_layout(wk, ttnn.TILE_LAYOUT))   # [1, nk, 1, 1] weights each expert's rows
-        y = ttnn.sparse_matmul(a, self.W2, sparsity=st["sp"], indices=idx16, program_config=self.pc2,
+        y = self.op2(a, self.W2, idx16, self.sh2) if fp4 else ttnn.sparse_matmul(a, self.W2, sparsity=st["sp"], indices=idx16, program_config=self.pc2,
                                is_input_a_sparse=True, is_input_b_sparse=True, memory_config=L1,
                                compute_kernel_config=self.cfg.ck_lofi)
         y = ttnn.reshape(y, (1, nk, 32, D))

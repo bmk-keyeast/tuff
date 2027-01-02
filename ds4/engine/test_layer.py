@@ -12,7 +12,7 @@ import ref as R
 from layer import Cfg, Layer, tile, pad_rows, HC, D
 
 L = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-fmt = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[sys.argv[2] if len(sys.argv) > 2 else "bfp8"]
+fmt = {"fp4": "fp4", "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}[sys.argv[2] if len(sys.argv) > 2 else "bfp8"]
 do_moe = "--moe" in sys.argv
 rec = torch.load(os.path.join(os.path.dirname(__file__), "..", "results", "ref_L0_2_3_p200.pt"), weights_only=False)
 d = rec["decode"][L]
@@ -32,7 +32,7 @@ def report(name, got, ref):
 dev = ttnn.open_device(device_id=0, trace_region_size=256 << 20, l1_small_size=32768)
 dev.enable_program_cache()
 cfg = Cfg(dev)
-lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, load_experts=do_moe)
+lay = Layer(cfg, ck, L, blk, expert_fmt=fmt, dense_fmt="fp8" if fmt == "fp4" else ttnn.bfloat8_b, load_experts=do_moe)
 lay.load_state(d["state"], P)
 T = lambda t, rows=32: ttnn.to_torch(t).float()[:rows]
 

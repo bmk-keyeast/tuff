@@ -1,0 +1,8 @@
+{
+ "wrong lut1 DataType.BFLOAT8_B": 0,
+ "wrong lut2 DataType.BFLOAT16": 0,
+ "wrong lut2 DataType.BFLOAT8_B": 0,
+ "cycles_per_tile copy + pack": 43.54517812572566,
+ "cycles_per_tile copy + LUT + pack": 146.2887562510673,
+ "cycles_per_tile copy + LUT (SFPLOADMACRO) + pack": 60.647231249788554
+}
