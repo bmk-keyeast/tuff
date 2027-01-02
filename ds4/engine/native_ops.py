@@ -98,9 +98,9 @@ class NativeGemv:
         if n4 and xs != ys:
             defines.append(("SCALE4_BF16", str((127 + xs - ys) << 7)))
         self.parts = parts
-        chunk = chunk or (k // 32 if per_slot_x else max([c for c in range(8, 81 if parts > 1 else 33, 8) if k // 32 % c == 0], default=8)); defines.append(("XCH", str(chunk)))
+        chunk = chunk or (k // 32 if per_slot_x else max([c for c in range(8, 81 if parts > 1 else 33, 8) if k // 32 % c == 0], default=8)); assert per_slot_x or k // 32 % chunk == 0, (k, chunk); defines.append(("XCH", str(chunk)))
         if parts > 1:
-            g = dev.compute_with_storage_grid_size(); assert n4 == 0 and n8 == 1 and not grouped and n // 32 * parts <= g.x * g.y and parts <= k // 128 and fp32; defines.append(("PARTS", str(parts)))
+            g = dev.compute_with_storage_grid_size(); assert n4 == 0 and n8 == 1 and not grouped and not per_slot_x and n // 32 * parts <= g.x * g.y and parts <= k // 128 and fp32; defines.append(("PARTS", str(parts)))
         self.defines, self.inflight, self.n4, self.n8, self.heads, self.tokens, self.zero = defines, inflight, n4, n8, heads, tokens, zero_skipped
         nk = n4 + n8
         self.pre = None                                             # {(x, y): (L1 address, first page, pages)}: see Prefetch

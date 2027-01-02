@@ -65,7 +65,8 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 - **The input x** goes to all cores by multicast, 24–32 tiles at a time (8 until S65). Same bits, nothing lost on whole matrices, up to 30 % off small ones: a flag
   and a wait per piece were the floor of a small product.
 - **Few output rows** (`parts`, S63): normally one core makes a whole output tile, so a matrix with 10 tile rows would leave 100 cores idle. Then up to 8 cores
-  share a tile, each multiplies a part of x, and the first one adds the partial sums in fp32.
+  share a tile, each multiplies a part of x, and the first one adds the partial sums in fp32. An option for slices: every matrix of the one-card engine has enough output tiles, so the engine
+  does not use it.
 
 ### The other fused ops
 
@@ -124,7 +125,7 @@ Everything below is a `ttnn.generic_op` with the kernels in `kernels/`; no tt-me
 - **Draft candidates from the base logits alone**: DSpark's Markov correction is large, 256 candidates hold the right draft in only 56 % of the cases.
 - **Sharing the gate's input by multicast**: 45 µs instead of 32. The product then waits for all of x.
 - **Host-side routing** (read the logits, top-6 on the CPU, write the ids back): 582 µs per layer, against 16 µs in
-  one trace. Even a program that stays on the card needs 16–31 µs for one round trip to a Python host (S61).
+  one trace. Even a program that stays on the card needs 12–31 µs for one round trip to a Python host (S61).
 - **`generalized_moe_gate`** (9.6 µs, one op): it selects in bf16 and picked a wrong expert set for 192 of 200 hard
   cases. A hybrid would need a `gather` (40 µs), which costs the saving.
 - **`unified_routed_expert_moe`** with V4's `ClampedSiluGlu` activation, used for decode: 960 µs for 6 experts
@@ -180,6 +181,8 @@ Measured in this round and dropped:
     that replaced it never does that.
 12. **The slices below use random weights** and were traced op after op. The product is checked against the exact result (error 0.2 %), but no program that stays on the card
     has multiplied with real weights yet, and the homelab figures rest on assumed speeds of four other GPUs.
+13. **S61's first kernel left the PCIe routing set** after writing to the host, so from the second round on its on-chip multicast could go astray; the test
+    did not check the data. The IOMMU logged no fault. Fixed (`noc_async_write_clear_pcie_state`), the data is now checked every round, the times stayed the same.
 
 ## The whole model on one card
 
@@ -252,10 +255,10 @@ The model does not fit on one card, so the card will share each layer with other
 | W13 | 50.1 | 78.7 | 134.6 | 256.5 | 469.7 |
 | W2 | 37.5 | 49.0 | 79.0 | 137.7 | 248.6 |
 
-- **Slices below 1/8 do not pay**: the time stops falling at 10–22 µs, the cost of bringing a wide x to the cores.
+- **Slices below 1/8 hardly pay when the input is wide** (wo_b, shared w13, wq_a + wkv): the time stops falling at 15–22 µs, the cost of bringing x to the cores. wq_b, with 1280 inputs, still gains.
 - **Experts are cheaper in groups**: 88 µs for one, 49 each for eight.
 - **Talking to the host** (`s61_stay.py`, `s62_pcie.py`): the card's own part of a stage is 2.05 µs. The card reads host memory in 1.3 µs plus the bytes at 6.3 GB/s (Gen2 x16;
-  a faster link changes only the second part). A round trip with 10 KB each way took 16 and 31 µs in two runs, most of it in ttnn's socket calls from Python. Copy, trace and read, the way the engine
+  a faster link changes only the second part). A round trip with 10 KB each way took 16, 21 and 31 µs in three runs, most of it in ttnn's socket calls from Python; every core's piece is checked. Copy, trace and read, the way the engine
   works today, took 53 and 85 µs.
 
 **What this means for the homelab** (*estimate*, simulated with the routes of 12 real texts; only the p150a's figures are measured, those of the V100, MI50, 4060 Ti and 2080 Super are assumptions):

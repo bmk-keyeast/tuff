@@ -31,6 +31,7 @@ def host(IN, OUT, piece, flags, rounds=2000):
             if now() - t > 3: raise SystemExit("no answer from the card")
         d.read_tensor(y); w.append(now() - t)
         if "CARD" not in flags: bad += int(y[0]) != i or int(y[-1]) != (int(x[-1]) if OUT == IN else int(y[-1]))
+        else: p = y[:NW * piece // 4].view(NW, piece // 4); bad += int((p != x[:piece // 4]).any())        # every core's piece is the start of this round's input
     h.barrier(1000); d.barrier(1000); c = log(rounds); assert not bad; n = 200; return dict(**q(torch.tensor(w[n:]).double().sort().values * 1e6), card_part=float(c[len(c) // 2]))
 for IN, OUT in ((64, 64), (1024, 64), (4096, 64), (10240, 64), (64, 1024), (64, 4096), (64, 10240), (10240, 10240)):
     k = f"host: {IN} B in, {OUT} B back, one core"; res[k] = host(IN, OUT, 16, ["HOST"]) ; print(k, {a: round(b, 2) for a, b in res[k].items()}, "us", flush=True)

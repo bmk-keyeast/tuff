@@ -48,6 +48,7 @@ void kernel_main() {
         noc_write_init_state<write_cmd_buf>(NOC_INDEX, NOC_UNICAST_WRITE_VC);
         noc_wwrite_with_state<noc_mode, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_WAIT, true, false>(NOC_INDEX, src, tx.d2h.pcie_xy_enc, host + tx.write_ptr, OUT, 1);
         noc_async_writes_flushed();
+        noc_async_write_clear_pcie_state(NOC_INDEX, write_cmd_buf);   // else the next on-chip write on this buffer goes to the host's address (red-team fix)
         socket_push_pages(tx, 1); socket_notify_receiver(tx);
 #endif
         log[0] = r + 1;
