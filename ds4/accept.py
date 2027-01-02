@@ -10,7 +10,7 @@ from the chains still alive, and the expected accepted length is 1 + a1 + a1 a2 
 
     PYTHONPATH=<dir with tokenizers 0.22> python accept.py --len 320 [--resume]     state after each layer goes to DS4_TMP (default /mnt/data500/dsv41-accept)
 """
-import argparse, http.client, json, os, sys, threading, time, urllib.parse, urllib.request
+import argparse, hashlib, http.client, json, os, sys, threading, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.nn.functional as F
@@ -152,6 +152,32 @@ def wait_for(ck, name):
         if not said:
             print("waiting for", os.path.basename(f), flush=True); said = True
         time.sleep(10)
+    verify(f)
+
+
+CHECKED = set()
+
+
+def verify(f):
+    """The shard's sha256 against the hub's (TMP/sums.txt, lines "<sha256>  <file>"), once per file. The sequential read also
+    fills the page cache, so the layer that follows does not fault its weights in one page at a time."""
+    sums = os.path.join(TMP, "sums.txt")
+    if f in CHECKED or not os.path.exists(sums):
+        return
+    want = {l.split()[1]: l.split()[0] for l in open(sums)}[os.path.basename(f)]
+    h, t = hashlib.sha256(), time.time()
+    with open(f, "rb", buffering=0) as fd:
+        os.posix_fadvise(fd.fileno(), 0, 0, os.POSIX_FADV_SEQUENTIAL)
+        while b := fd.read(16 << 20):
+            h.update(b)
+    if h.hexdigest() != want:
+        raise SystemExit(f"{f}: sha256 differs from the hub's, download it again")
+    CHECKED.add(f); print(f"{os.path.basename(f)}: sha256 ok, {time.time() - t:.0f} s", flush=True)
+
+
+def drop_cache(f):
+    with open(f, "rb") as fd:
+        os.posix_fadvise(fd.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
 SHARED = ("compress_kv", "index_k", "topk_idxs", "candidates")
@@ -203,6 +229,7 @@ def run_main(M, args, ck, seqs, eng):
         st["next"] = L + 1
         torch.save(st, st_path + ".tmp"); os.replace(st_path + ".tmp", st_path)
         del blk
+        drop_cache(os.path.join(ROOT, ck.map[f"layers.{L}.attn.wq_a.weight"]))
         print(f"layer {L}: load {tl:.0f} s, forward {time.time() - t:.0f} s", flush=True)
     wait_for(ck, "head.weight")
     norm, head, out = ck.raw("norm.weight").float(), ck.raw("head.weight").float(), {}
