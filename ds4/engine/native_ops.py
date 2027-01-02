@@ -172,7 +172,9 @@ class Prefetch:
     def kernel(self, target, busy, lo, hi):
         """The copy of pages lo..hi-1 per core, to run inside a program that uses only the first `busy` cores."""
         G, op, C = self.dev.compute_with_storage_grid_size(), target.op, ttnn.CoreCoord
-        y, x = divmod(busy, G.x); r = {ttnn.CoreRange(C(0, y + (x > 0)), C(G.x - 1, G.y - 1))}
+        y, x = divmod(busy, G.x); r = set()
+        if y + (x > 0) < G.y:
+            r.add(ttnn.CoreRange(C(0, y + (x > 0)), C(G.x - 1, G.y - 1)))
         if x:
             r.add(ttnn.CoreRange(C(x, y), C(G.x - 1, y)))
         return ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, "prefetch.cpp"), core_ranges=ttnn.CoreRangeSet(r),

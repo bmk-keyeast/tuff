@@ -21,7 +21,7 @@ for cap in (6, 12, 24, 48):
     for r in R.values():
         a, b = r[:, :160].reshape(-1), r[:, 160:].reshape(-1); top = torch.bincount(a, minlength=384).topk(cap).indices; st.append(torch.isin(b, top).float().mean().item())
     res[f"cache {cap}"] = dict(lru=h, popular=mean(st)); print(f"{cap:3d} experts per layer ({cap * 20:4d} MB): LRU hits {h:.1%}, popular set hits {mean(st):.1%}")
-for T in (2, 4, 6, 8, 16):
+for T in (2, 3, 4, 5, 6, 8, 16):
     con = mean([mean([len(set(r[i, s:s + T].flatten().tolist())) for i in range(4) for s in range(64, 320 - T, T)]) for r in R.values()])
     mix = mean([mean([len(set(r[:min(4, T), s:s + max(1, T // 4)].flatten().tolist())) for s in range(64, 300, 8)]) for r in R.values()]) if T in (2, 4, 8, 16) else None
     res[f"T{T}"] = dict(consecutive=con, four_texts=mix); print(f"{T:2d} tokens need of {6 * T:2d} experts: consecutive {con:5.1f} distinct;  " + (f"spread over {min(4, T)} different texts {mix:5.1f}" if mix else ""))

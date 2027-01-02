@@ -31,12 +31,14 @@ def finish(ax, path, title, note=None):
 
 
 # 1. layer-0 decode time per optimization round --------------------------------------------------------------------
-old, now = load("s8_layer0_bfp8.json"), load("s8_layer0_fp4.json")
+old, now = load("s8_layer0_bfp8.json"), load("s8_layer0_fp4.json")           # `now`: stages, each traced alone, without the SRAM prefetch
+LAYER = load("s26_multitoken.json")["T1"]["us"]                                 # the whole layer as it runs
 steps = [("first draft (S8)", 3809, GRAY), ("ttnn ops, tuned (S9-S19), bfp8 weights", old["LAYER"], GRAY),
          ("experts in their own FP4, decoded in the multiply (S21)", 1440, BLUE),
          ("dense weights in their own FP8, shared expert in the same op (S22)", 1322, BLUE),
-         ("fused routing, hyper-connection and attention ops (S23-S25)", now["LAYER"], BLUE)]
-fig, ax = plt.subplots(figsize=(8, 2.9))
+         ("fused routing, hyper-connection and attention ops (S23-S25)", 885, BLUE),
+         ("SRAM prefetch of the next dense weights (S29)", 861, BLUE), ("each expert's second input multicast to its cores (S34)", LAYER, BLUE)]
+fig, ax = plt.subplots(figsize=(8, 3.6))
 ys = list(range(len(steps)))[::-1]
 for y, (lab, v, c) in zip(ys, steps):
     ax.barh(y, v, height=0.6, color=c)
@@ -46,7 +48,7 @@ ax.axvline(640, color=ORANGE, linewidth=2)
 ax.text(660, -0.8, "weight-streaming floor now ~640 us (estimate: 281 MB at 440 GB/s)", fontsize=8, color=TEXT2)
 ax.set_xlabel("one decode layer (layer 0, real weights), trace replay on the card, us")
 ax.set_xlim(0, 4300); ax.set_ylim(-1.1, len(steps) - 0.5)
-finish(ax, "layer_time.png", "Layer-0 decode: 3.81 ms -> %.2f ms, now with the checkpoint's own weights" % (now["LAYER"] / 1000))
+finish(ax, "layer_time.png", "Layer-0 decode: 3.81 ms -> %.2f ms, now with the checkpoint's own weights" % (LAYER / 1000))
 
 # 2. per-stage: previous round vs now -----------------------------------------------------------------------------------
 names = [("hc_mix", 2), ("hc_pre+norm", 2), ("hc_post", 2), ("attention", 1), ("moe(routed+shared)", 1)]
@@ -112,6 +114,17 @@ ax.set_xlabel("us on the card (log scale)")
 ax.legend(frameon=False, loc="lower right", fontsize=8)
 finish(ax, "alternatives.png", "ttnn alternatives measured on this card (first rounds)",
        "Rejected for accuracy even when faster: bf16 gate op (wrong experts), fewer Sinkhorn iterations (not converged).")
+
+# 4b. what one token costs beyond layer 0: every part of the model that has been timed on the card ------------------------------------
+s32, s36, s37 = load("s32_compressed_layer.json")["layer_us"], load("s36_head.json"), load("s37_source_layer.json")
+parts = [("window layer (0, 1)", LAYER), ("compressed-attention layer (2-39)", s32), ("  + index source (8 of them)", s37["index_source_us"]),
+         ("  + KV and index source (4 of those)", s37["kv_and_index_source_us"]), ("output head, bf16 as in the checkpoint", s36["head bf16, block 2, HiFi2"]["us"]),
+         ("output head, bfp8 copy (not lossless)", s36["head bfp8, block 4, HiFi2"]["us"])]
+fig, ax = plt.subplots(figsize=(8, 2.8))
+for i, (n, v) in enumerate(parts):
+    y = len(parts) - 1 - i; ax.barh(y, v, height=0.6, color=GRAY if "copy" in n else BLUE); ax.text(v + 30, y, f"{v:,.0f} us", va="center", fontsize=9, color=TEXT)
+ax.set_yticks(range(len(parts))); ax.set_yticklabels([n for n, _ in parts][::-1], fontsize=8.5); ax.set_xlim(0, 3200); ax.set_xlabel("us per token on the card, trace replay")
+finish(ax, "model_parts.png", "The other parts of the model, measured")
 
 # 5. several tokens per step: measured cost, and what the draft head's measured acceptance makes of it -----------------------
 m = load("s26_multitoken.json"); ks = [1, 2, 3, 4, 5, 6]; cost = [m[f"T{k}"]["us"] for k in ks]

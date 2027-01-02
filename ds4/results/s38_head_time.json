@@ -1,0 +1,11 @@
+{
+ "bfp4 block 4 LoFi": 1289.8065500053235,
+ "bfp4 block 8 LoFi": 1307.8567999968982,
+ "bfp4 block 4 HiFi2": 1309.8441000011007,
+ "bfp8 block 4 LoFi": 1587.469699995836,
+ "bfp8 block 8 LoFi": 1609.0469000005214,
+ "bfp8 block 4 HiFi2": 1588.4523499948955,
+ "exact rescoring of 32 rows": 129.55905000353596,
+ "exact rescoring of 192 rows": 150.61755000260746,
+ "ttnn.topk 32 of 129280, 1 row": 581.8339000143169
+}
