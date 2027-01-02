@@ -24,7 +24,7 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 | Error of a weight product | 0.17 %, down from 0.8–1.9 % with bfp8 copies |
 | Against DeepSeek's `model.py` on the CPU, 12 consecutive steps | relative error 0.004–0.008 when the experts agree; 11 of 12 steps pick the same 6 experts, the other is a tie (below) |
 | 2 / 3 / 4 / 5 tokens in one step (compressed layer) | 1.01 / 1.16 / 1.26 / 1.42 ms |
-| Speculative decoding with the checkpoint's draft head (*estimate* from measured parts) | **1.67×** on average when its confidence decides how many drafts to check (always 3: 1.53×); code 2.20×, English prose 1.36×, Korean 1.38× |
+| **Speculative decoding in the whole model** | 4 tokens per step in **53.8 ms**, drafts 5.8 ms, both measured with the host's part. With the draft acceptance of 1257 tokens that is **43.5 tokens/s**, 1.67× (*estimate*): code 55.9, English prose 37.3, Korean 36.9 |
 | One trace for every position | yes: the position is a device tensor (checked over 40 consecutive positions) |
 
 ![model parts](docs/model_parts.png)
@@ -211,14 +211,16 @@ every expert already there:
 | 4 tokens per step against the reference | the same 12 of 12 (`aq`) and 11 of 12 (`ideal`) as one token at a time; rejected tokens leave no trace |
 | Draft layers against the reference | error 0.6–0.7 %; right drafts of 3: 2.04 on code (reference 2.04), 0.80 on Korean prose (reference 0.89), 55 passes each |
 | Generated text | the same as one token at a time (Korean, 9 tokens) |
-| Speed of that text | 38.4 tok/s in 4 steps; an earlier run of 23 tokens with always three drafts: 28.6 tok/s. Too short for an average: `accept.py` has the rates of 1257 tokens |
+| Speed of that text | 38.4 tok/s in 4 steps; an earlier run of 23 tokens with always three drafts: 28.6 tok/s. Too short for an average |
+| Average (*estimate*: these times with `accept.py`'s rates, 1257 tokens, `bench/s59_speed_in_engine.py`) | 43.5 tok/s against 26 without drafts: code 55.9, English markdown 42.9, English prose 37.3, Korean prose 36.9 |
 
 These rates hold for steps that find every expert on the card. A new text does not: see above.
 
 ### Server
 
 `server.py` speaks the OpenAI protocol (`/v1/chat/completions`, streamed or not, `/v1/completions`), one request at a time. The caches stay on the card, so the next turn of a chat
-pays for the added tokens alone. Context: 2048 tokens. No tools, no images.
+pays for the added tokens alone. Context: 2048 tokens. No tools, no images. First real chat, every expert from the hard disk: 16 prompt tokens and a 2-token answer took 476 s and 2053
+expert loads, the next question (17 of 29 tokens reused) 196 s.
 
 ## What is left
 

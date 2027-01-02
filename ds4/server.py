@@ -5,7 +5,7 @@ The caches of the last conversation stay on the card, so its next turn only pays
 
 Listens on this machine only unless told otherwise; there is no authentication. ENGRAM ROWS: without a local copy of the two engram tables their rows come by HTTP range from the
 public checkpoint, and which rows a text needs tells something about the text. The server therefore refuses to start without the tables unless --remote-engram is given."""
-import argparse, json, os, sys, threading, time, uuid
+import argparse, json, os, signal, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path[:0] = [os.path.join(HERE, "engine"), os.path.join(HERE, "bench"), HERE]
 NAME = "deepseek-v4.1-flash-1214"
@@ -46,7 +46,7 @@ def make_engine(a):
 
 
 class Api(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"; eng = lock = None; max_ctx = 2048
+    protocol_version = "HTTP/1.1"; eng = lock = None; stopping = False; max_ctx = 2048
 
     def log_message(self, f, *a): pass                                         # no request content in any log
 
@@ -92,6 +92,10 @@ class Api(BaseHTTPRequestHandler):
             try:
                 if stream and is_chat: event(chunk(dict(role="assistant")))
                 for toks in g:
+                    if self.stopping: break
+                    if not toks:                                               # still reading the prompt: shows that the connection lives, or that it does not
+                        if stream: self.wfile.write(b": reading the prompt\n\n"); self.wfile.flush()
+                        continue
                     count += len(toks)
                     for k, v in split(text.add(toks)):
                         parts[k] += v
@@ -119,6 +123,11 @@ if __name__ == "__main__":
     p.add_argument("--cost", type=lambda s: [float(v) for v in s.split(",")], default=[41, 46, 51, 54], help="ms of a step with 0,1,2,3 drafts (S58)"); a = p.parse_args()
     if not a.remote_engram: sys.exit("no local engram tables: their rows would be fetched from the public checkpoint, which shows something of every text. Start with --remote-engram to accept that.")
     e = make_engine(a); s = serve(e, a.host, a.port, a.context); print(f"http://{a.host}:{a.port}/v1", flush=True)
+
+    def end(*_): raise KeyboardInterrupt
+    for v in (signal.SIGINT, signal.SIGTERM): signal.signal(v, end)            # also when started in the background, where SIGINT is ignored
     try: s.serve_forever()
     except KeyboardInterrupt: pass
-    finally: e[0].close()
+    Api.stopping = True
+    with Api.lock: e[0].close()                                                 # a running answer ends after its present step; then the card is closed properly
+    os._exit(0)

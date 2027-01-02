@@ -9,6 +9,7 @@ ans={"v":"안녕하세요 🙂 반갑습니다. STOP 뒤"}; seen=[]; closed=[0]
 def gen(ids,n,temp,top_p,seed):
     seen.append((ids,temp,top_p)); o=tok.encode(ans["v"],add_special_tokens=False).ids+[1]; o=o[:n]
     try:
+        yield []
         for i in range(0,len(o),3): yield o[i:i+3]; time.sleep(.005)
     finally: closed[0]+=1
 chat=lambda m,mode,eff=None: enc.tokenize_prompt(enc.encode_messages(m,thinking_mode=mode,reasoning_effort=eff),T())

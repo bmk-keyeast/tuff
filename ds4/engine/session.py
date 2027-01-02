@@ -41,7 +41,7 @@ class Session:
         return out
 
     def generate(self, ids, n, pick=None, stop=(EOS,)):
-        """Yields lists of new tokens (1 .. T at a time), up to n, the stop token included."""
+        """Yields lists of new tokens (1 .. T at a time), up to n, the stop token included; an empty list after each step that only read the prompt, so that the caller can stop there."""
         m, T, pick = self.m, self.m.T, pick or sampler(); ids, P = list(ids), len(ids); pos = len(self.past)
         if ids[:pos] != self.past or pos >= P: m.reset(); self.past, self.kept, self.busy, pos = [], None, True, 0
         self.stats = s = dict(prompt=P, reused=pos, done=pos, new=0, loaded=0, steps=0, drafts=0, accepted=0, loads=m.pool.loads); new, rate, self.drafts = 0, 2 / 60, []
@@ -59,5 +59,5 @@ class Session:
             self.past = ids[:pos] + toks[:k]; ids = ids + out if out else ids; self.kept = k; new += len(out); nxt = ids[pos + k]
             if m.draft: self.drafts = m.draft(nxt, pos, k)
             pos += k; s.update(done=pos, new=new, loaded=m.pool.loads - s["loads"])
-            if out: yield out
+            yield out
             if out and out[-1] in stop: return
