@@ -130,6 +130,7 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S40 speculation | `bench/s40_speculation.py` | estimate from measured parts: 1.46× with 3 drafts (code 1.97×, English prose 1.26×, Korean 1.20×) |
 | S41 engram | `bench/s41_engram.py` | 520 µs, 0.2–0.3 % from the reference formula with real rows; its first run exposed S42 |
 | S42 FP8 range | `bench/s42_fp8_range.py` | outputs above 2^16 × scale overflowed fp32 (16 for wq_a); inputs now carry 2^-16, ordinary outputs bit-identical |
+| S44 chain | `bench/s44_chain.py` | layers 2 → 3 with their own experts in one trace, 4 positions: same experts 8 of 8, error 0.004–0.012, appended cache row 0.005; 1989 µs |
 | Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent

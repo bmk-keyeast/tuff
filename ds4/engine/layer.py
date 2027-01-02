@@ -131,6 +131,7 @@ class Layer:
             self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size,
                                         far=4 if self.ratio else 0, ys=XS)           # + 512 rows of the compressed KV cache (S30)
             self.far = {}                     # compressed layers: cache=, idx= (device tensors owned by the source layers)
+            self.source = None                # source_ops.Source of an index source layer
             self.wo_a = Fp8Dense(dev, ck, a + "wo_a.weight", groups=OG, xs=XS, ys=XS)
             self.wo_b = Fp8Dense(dev, ck, a + "wo_b.weight", xs=XS)
             if self.pf is not None:
@@ -359,8 +360,11 @@ class Layer:
 
     def attention_native(self, x):
         qkv = self.wqkv(x)
-        q = self.wq_b(self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm))
+        qr = self.rms(ttnn.slice(qkv, (0, 0), (32, QR)), self.q_norm)
+        q = self.wq_b(qr)
         kv = self.rms(ttnn.slice(qkv, (0, QR), (32, QR + HD)), self.kv_norm)
+        if self.source is not None:           # an index source picks the rows for itself and the layers after it (they share `far`)
+            self.far["idx"] = self.source(x, qr, self.pos_t)
         return self.wo_b(self.wo_a(self.attn(q, kv, self.ring, self.pos_t, self.carry("wo_b"), **self.far)))
 
     def attention(self, x):

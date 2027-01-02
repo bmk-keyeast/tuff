@@ -1,0 +1,52 @@
+{
+ "pos 200 layer 2": {
+  "rel": 0.0046174852177500725,
+  "pcc": 0.999990701675415,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 200 layer 3": {
+  "rel": 0.006111057475209236,
+  "pcc": 0.9999834895133972,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 201 layer 2": {
+  "rel": 0.004982891492545605,
+  "pcc": 0.9999871850013733,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 201 layer 3": {
+  "rel": 0.006302623078227043,
+  "pcc": 0.9999794960021973,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 202 layer 2": {
+  "rel": 0.005401849281042814,
+  "pcc": 0.9999859929084778,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 202 layer 3": {
+  "rel": 0.006770751439034939,
+  "pcc": 0.9999780654907227,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 203 layer 2": {
+  "rel": 0.004097592551261187,
+  "pcc": 0.9999926090240479,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "pos 203 layer 3": {
+  "rel": 0.011842223815619946,
+  "pcc": 0.9999318718910217,
+  "experts_same": true,
+  "outside_reach": 0
+ },
+ "cache_row_rel": 0.0047514960169792175,
+ "chain_us": 1989.4296599977679
+}

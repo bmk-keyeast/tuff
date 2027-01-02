@@ -14,7 +14,7 @@ Python dispatch inside the timed region. Numbers marked *estimate* are calculate
 | | |
 |---|---|
 | Window layer (layer 0, real weights) | **0.84 ms** with the original FP4 / FP8 weights (tuned ttnn ops with bfp8 copies: 1.61 ms; first draft: 3.81 ms) |
-| Compressed-attention layer (38 of 40), 512 picked rows | **0.88 ms** |
+| Compressed-attention layer (38 of 40), 512 picked rows | **0.88 ms**; layers 2 → 3 chained with their own experts match the reference |
 | Output head, same token as the full bf16 head | **1.46 ms** instead of 2.87 (1257 of 1257 real hidden states agree) |
 | One token through all parts (*estimate*: sum of measured parts) | 38.8 ms, if about 16 cards held the weights and moving data between them were free |
 | Weights on the card per layer | experts 576 B per tile instead of 1088 (**1.89× more experts per GB**), dense 1024 instead of 1088 |
@@ -134,9 +134,10 @@ Measured in this round and dropped:
 
 ## Red-team review
 
-1. **The parts have not run as one model.** Compressed layer 3 was checked against the reference up to its attention output (0.4 %); its timing uses
-   layer 0's experts. Source layers, engram and head were checked one by one. The 38.8 ms is a sum, without card-to-card transfers and without the
-   host's lookups in the two 100 GB engram tables.
+1. **The parts have not run as one model.** The longest chain is layers 2 and 3 (S44): a source layer and the layer that reads its cache and row
+   list, each with its own experts, in one trace over 4 positions. All 8 expert sets match the reference, relative error 0.004–0.012. That chain
+   takes 1989 µs, 3 % more than the sum of its separately timed parts, so the 38.8 ms (a sum) is probably a little low. It also leaves out
+   card-to-card transfers and the host's lookups in the two 100 GB engram tables.
 2. **Expert flips.** With HiFi3, 1 of 12 steps picks a different 6th expert (329 instead of 38). The two scores are 10.2037 and
    10.2030 on the card. Three of the 12 steps have such a tie (gap below 0.001, `bench/s28_ties.py`). An earlier run with
    *less* precise arithmetic matched 12 of 12, which was luck. The two CPU references, with and without FP8 activations,
@@ -159,7 +160,7 @@ Measured in this round and dropped:
 
 ## What is left
 
-1. One traced run of a compressed layer with its own experts, then a chain of layers, against the reference.
+1. A longer chain: as many real layers as fit on the card, fed with real tokens, with engram and head.
 2. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
 3. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
 4. The bfp4 head copy runs at 290 GB/s in ttnn. The FP4 kernel's 440 would bring the head to about 1 ms (*estimate*).
