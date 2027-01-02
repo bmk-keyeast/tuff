@@ -130,4 +130,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt: pass
     Api.stopping = True
     with Api.lock: e[0].close()                                                 # a running answer ends after its present step; then the card is closed properly
-    os._exit(0)
