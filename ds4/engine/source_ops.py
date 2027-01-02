@@ -57,3 +57,32 @@ class Source:
             io = [pos, lat, tail, key, self.cache, self.keys]; self._op("src_store.cpp", [self.ratio], io, 64 + 1024 + 256, io)
         q = self.mm(self.wq(qr), self.R[0])
         return self.idx(q, self.mm(x, self.wp, self.cfg.gemv(5120, 32, 1, 16)), self.keys, pos)          # (ttnn's own config: 119 us instead of 16)
+
+
+class SourceT(Source):
+    """Source for T tokens per step, of which the next step may keep only the first a (speculative decoding). pos tensor: word 0 = position of the first token, word 1 = a,
+    how many tokens of the step before were kept. `last` holds that step's kv | score of all its rows; whoever drives the steps copies `next` there first."""
+
+    def __init__(self, cfg, ck, L, freqs_cis, ratio, owns_kv, cache=None, keys=None, tokens=1):
+        super().__init__(cfg, ck, L, freqs_cis, ratio, owns_kv, cache, keys); dev, T = self.dev, tokens; self.T = T
+        if T > 1:
+            self.wq = Fp8Dense(dev, ck, f"layers.{L}.attn.indexer.wq_b.weight", heads=4, tokens=T, xs=XS); self.idx = Indexer(dev, ratio, tokens=T)
+        self.R = [tile(torch.eye(128).expand(1, T, 128, 128), dev) for _ in range(2)]
+        e = torch.zeros(1, T, 32, 32); e[0, range(T), 0, range(T)] = 1; self.pick = tile(e, dev)                        # row t -> row 0 of tile row t
+        if owns_kv: self.next, self.prev = (tile(torch.zeros(32, 1024), dev, ttnn.float32) for _ in range(2))
+
+    def __call__(self, x, qr, pos):
+        T, each = self.T, lambda a: self.mm(self.pick, ttnn.reshape(a, (1, 1, 32, a.shape[-1])))
+        self._op("src_rope_t.cpp", [self.ratio, T], [pos, self.table, self.R[0]], 256 + 4096, [pos, self.table, *self.R])
+        if self.owns:
+            c = self.mm(x, self.wc, self.pc, ttnn.float32)
+            if self.ratio > 1:
+                io = [pos, self.state, c, self.prev]; self._op("src_shift.cpp", [T, 32], io, 64 + 32 * 2 * T * 64, io)
+                kv, sc = ttnn.slice(c, (0, 0), (32, 512)), ttnn.slice(c, (0, 512), (32, 1024)); k0, s0 = ttnn.slice(self.prev, (0, 0), (32, 512)), ttnn.slice(self.prev, (0, 512), (32, 1024))
+                lat = ttnn.add(k0, ttnn.multiply(ttnn.sigmoid(ttnn.subtract(sc, s0)), ttnn.subtract(kv, k0)), dtype=ttnn.bfloat16); ttnn.copy(c, self.next)
+            else:
+                lat = ttnn.typecast(c, ttnn.bfloat16)
+            lat = self.n1(lat, 1e-20); key = self.mm(each(self.n2(self.mm(lat, self.wk), 1e-20)), self.R[1]); tail = self.mm(each(ttnn.slice(lat, (0, 384), (32, 512))), self.R[1])
+            io = [pos, lat, tail, key, self.cache, self.keys]; self._op("src_store_t.cpp", [self.ratio, T], io, 64 + 1024 + 256, io)
+        q = ttnn.reshape(self.mm(ttnn.reshape(self.wq(qr), (1, T, 32, 128)), self.R[0]), (T * 32, 128)); w = self.mm(x, self.wp, self.cfg.gemv(5120, 32, 1, 16))
+        return self.idx(q, w if T == 1 else ttnn.reshape(each(w), (T * 32, 32)), self.keys, pos)

@@ -143,6 +143,13 @@ Layer 0: 1608 → **885 µs**, with the checkpoint's own FP4 / FP8 weights.
 | S53 whole model | `bench/s53_model.py` | 40 layers, engram, head on one card, 12 tokens of a Korean text, 1201 experts: 12 of 12 next tokens as the reference with activation quantization; 35.6 ms per token on the card, 38.5 with the host's part (the sum of the parts was 35.5) |
 | S54 ties | `bench/s54_ties.py` | every layer on the reference's input: error 0.35 %, at most 0.93 %; other experts in 6 of 480 cases, scores ≤ 0.0006 apart. So the steps in the free run's error are ties, not a fault of a layer |
 | Generation | `generate.py` | `대한민국의 수도는` → `서울특별시이다. 대한민국 헌법`, the card alone, greedy, 196 experts replaced on the way; 10–29 s per new token from the hard disk |
+| | | The same from an SSD cache of packed experts (`DS4_PACKED`): 0.9–2.4 s per new token. Code text, 8 tokens: 8 of 8 next tokens as `ideal`, 7 of 8 as `aq` |
+| S55 source layers, several tokens | `bench/s55_multi_source.py` | 4 tokens per step, 1–4 of them kept, junk in the rejected ones: same quality as one at a time, earlier cache rows untouched; 165 µs for 1 token, 266 for 4. 4 is the limit: the Indexer keeps one DEST register per token |
+| S56 whole model, 4 tokens per step | `bench/s56_multi_model.py` | 40 layers, 12 tokens of the Korean text in steps that keep 3, 4, 1, 2, 2: 12 of 12 next tokens as `aq`, 11 of 12 as `ideal`, like one token at a time; 49.8 ms per step for the traces, 55–61 with the host's part. A repeated step gives the same tokens |
+| S57 draft layers on the card | `bench/s57_draft.py`, `ref_draft.py` | the three draft layers, `main_proj` and the head in one trace: 4.4–4.6 ms for 5 drafts. Error 0.6–0.7 % (median) against the reference without activation quantization. Right drafts of 3, 55 passes: code 2.04 (reference 2.04), Korean 0.80 (0.89) |
+| S58 parts of a step | `bench/s58_step_parts.py` | 4 tokens, 12.9 distinct experts per layer: 40 layers 50.3 ms, head 1.1, host 4–5. Free places of a step used to pick experts of their own: 1 token took 54.0 ms and 11.5 experts per layer. The router now skips them: 43 / 48 / 53 / 57 ms for 1 / 2 / 3 / 4 tokens |
+| Session | `engine/session.py`, `bench/test_session.py` | prefill, drafts, stop tokens, caches kept over turns, sampling without changing the distribution: 9000 random turns against a stand-in model, 0 wrong |
+| Server | `server.py`, `bench/test_server.py` | OpenAI-compatible HTTP over the session; HTTP side tested with a stand-in engine, 11 of 11 |
 | Draft acceptance | `accept.py` | DSpark (3 small layers, 5 tokens per pass), 4 texts × 320 tokens: 72 / 71 / 76 / 81 / 84 % for drafts 1–5, 2.63 tokens per step with 3 drafts |
 
 Traps met on the way: FP4 −0 must become +0 (bfp −0 unpacks to −inf); `Force_shared_exp` makes the unpacker skip the exponent
@@ -150,4 +157,4 @@ section; the softmax inside the comb coefficients needs its `+eps` (1e-6 entries
 another process may still compile it (the mixed versions hang the card: `tt-smi -r 0`); never multicast to the sender alone (the whole PC
 froze during the first run of such a kernel): one receiver gets a plain write. On NoC 1 (writer kernels) a multicast rectangle runs from its high corner
 to its low one. NoC writes need source and destination equal mod 16. Keep one tile shape per unpacker, or reconfigure it in full. `ttnn.from_torch` hangs on a row-major tensor that is mapped from a file:
-clone it. A small interleaved L1 tensor costs a page on every core, so scratch buffers that exist once per layer fill the SRAM long before their size does.
+clone it. Repeating a step must not hand over the source layers' state again (`again=True`). A small interleaved L1 tensor costs a page on every core, so scratch buffers that exist once per layer fill the SRAM long before their size does.

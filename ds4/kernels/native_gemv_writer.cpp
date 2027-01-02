@@ -1,7 +1,7 @@
 // Writer of the native-format GEMV. (1) FP4 slots: drops the real bfp8 exponents over the ones the packer wrote for the
 // unscaled values: 64 bytes per tile, a local NoC write; cb_raw (packer -> here) and cb_dec (here -> matmul) are the same L1.
 // (2) sends each finished output tile to its page. HEADS > 0: the output row of token t is cut into heads of HEADS tiles, head
-// h going to row h % 32 of tile row 2 t + h / 32. ZERO: slots that were skipped get zero tiles.
+// h going to row h % 32 of tile row t * (heads / 32) + h / 32. ZERO: slots that were skipped get zero tiles.
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(0), core = get_arg_val<uint32_t>(1), ncores = get_arg_val<uint32_t>(2);
@@ -40,7 +40,7 @@ void kernel_main() {
         if constexpr (HEADS > 0) {
             const uint32_t h = page / HEADS, k = page % HEADS, r = h % 32, off = (r < 16 ? r : r + 16) * 32;
             for (uint32_t t = 0; t < TOK; ++t) {
-                const uint64_t d = so.get_noc_addr((t * 2 + h / 32) * HEADS + k, off);
+                const uint64_t d = so.get_noc_addr((t * (NT / HEADS / 32) + h / 32) * HEADS + k, off);
                 noc_async_write(o + t * 32, d, 32);
                 noc_async_write(o + t * 32 + 512, d + 512, 32);
             }

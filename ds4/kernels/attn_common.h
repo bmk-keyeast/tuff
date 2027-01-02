@@ -1,6 +1,14 @@
 // Shared by the attention readers: the rotation tiles of a position, built on the card from a cos / sin table row.
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+// position of row t. BLOCK (draft layers): rows 0 .. BLOCK - 1 are drafts behind the a main tokens that count, the rows after them those main tokens, from p0 on
+inline uint32_t position(uint32_t p0, uint32_t a, uint32_t t) {
+#ifdef BLOCK
+    return t < BLOCK ? p0 + a + t : p0 + t - BLOCK;
+#else
+    return p0 + t;
+#endif
+}
 inline uint32_t bf16(uint32_t u) { return (u + 0x7FFF + ((u >> 16) & 1)) >> 16; }
 inline void zero(uint32_t addr, uint32_t bytes) {
     const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);

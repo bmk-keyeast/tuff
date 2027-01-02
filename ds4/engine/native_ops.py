@@ -228,7 +228,7 @@ class GateRoute:
         self.dev, self.T, self.K, self.KT, self.E, self.NE, self.nk = dev, tokens, k, w.shape[0] // 32, w.shape[1], w.shape[1] // 32, tokens * k + 1
         self.w = w if isinstance(w, ttnn.Tensor) else up(w, ttnn.bfloat16); self.b = up(bias[None].expand(32, -1), ttnn.float32)
         self.scale, self.one = struct.unpack("<I", struct.pack("<f", scale * 2.0 ** -xs))[0], (127 - xs) << 7
-        self.map = self.idx = None                                  # map: [1, E] uint16 row-major L1, expert -> slot (expert_pool.py); idx: a fixed output [1, 1, 1, 2 nk]
+        self.map = self.idx = self.live = None                                  # map: [1, E] uint16 row-major L1, expert -> slot (expert_pool.py); idx: a fixed output [1, 1, 1, 2 nk]; live (with map): uint32 [1, 8], word 2 = rows that are real tokens, 0 for all
         G = dev.compute_with_storage_grid_size(); self.G = G
         self.workers = ttnn.num_cores_to_corerangeset(self.NE, G, row_wise=True); self.all = ttnn.num_cores_to_corerangeset(self.NE + 1, G, row_wise=True)
         r = ttnn.CoreCoord(self.NE % G.x, self.NE // G.x); self.root, self.rset, self.BUSY = r, ttnn.CoreRangeSet({ttnn.CoreRange(r, r)}), self.NE + 1
@@ -236,8 +236,8 @@ class GateRoute:
     def __call__(self, x, extra=()):
         """x [32, D] bf16 L1 -> idx [1, 1, 1, nk] uint16 row-major, w [1, nk, 32, 1] bf16 tiles."""
         al = lambda shape, dt, lay: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, lay, self.dev, ttnn.L1_MEMORY_CONFIG)
-        mp = [self.map] if self.map is not None else []
-        idx, w = self.idx if self.idx is not None else al([1, 1, 1, self.nk * (1 + len(mp))], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        mp = [self.map, self.live] if self.map is not None else []
+        idx, w = self.idx if self.idx is not None else al([1, 1, 1, self.nk * (2 if mp else 1)], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args()); T, K, page = self.T, self.K, idx.buffer_aligned_page_size(); up = lambda n: (n + 63) // 64 * 64
         half = ttnn.TileDescriptor(16, 32, False)
         def cb(i, fmt, size, n, tile=None):
@@ -255,7 +255,7 @@ class GateRoute:
         m = [ttnn.UnpackToDestMode.Default] * 64; m[2] = ttnn.UnpackToDestMode.UnpackToDestFp32; cc.unpack_to_dest_mode = m
         ks = [kern("gate_reader.cpp", self.workers, [self.KT, self.NE] + acc(self.w) + acc(self.b), rr, ttnn.ReaderConfigDescriptor()),
               kern("gate_writer.cpp", self.workers, [self.KT, T, K] + acc(x), rw, ttnn.WriterConfigDescriptor()), kern("gate_compute.cpp", self.workers, [self.KT], ttnn.RuntimeArgs(), cc),
-              kern("route.cpp", self.rset, [T, K, self.E, page, self.one] + acc(x) + acc(x) + acc(idx) + acc(w) + sum((acc(t) for t in mp), []), rt, ttnn.ReaderConfigDescriptor(), [("LISTS", "1")] + [("MAP", "1")] * len(mp))]
+              kern("route.cpp", self.rset, [T, K, self.E, page, self.one] + acc(x) + acc(x) + acc(idx) + acc(w) + sum((acc(t) for t in mp), []), rt, ttnn.ReaderConfigDescriptor(), [("LISTS", "1")] + [("MAP", "1")] * bool(mp))]
         ttnn.generic_op([x, self.w, self.b] + mp + [idx, w], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=self.all, initial_value=0) for i in (0,)]))
         return idx, w
 
@@ -286,21 +286,34 @@ def upload_pages(dev, pages, mem=ttnn.DRAM_MEMORY_CONFIG):
     return ttnn.from_torch(pages, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mem)
 
 
+_ahead = {}
+
+
+def prepare(pool, ck, *names):
+    """fp8_common_scale of these matrices in a thread: the call that wants one finds it done"""
+    for n in names:
+        n = [n] if isinstance(n, str) else n; _ahead.setdefault((id(ck), *n), pool.submit(_common_scale, ck, n))
+
+
 def fp8_common_scale(ck, names):
     """FP8 weights (stacked along `out`) with one scale for the whole matrix: (float8_e4m3 [out, in], scale, SNR dB). The
     checkpoint scales each 32x32 block by a power of two, at most 2^4 apart inside a matrix; block values are moved to the
     largest of those exponents, which is exact unless a value drops into e4m3's subnormals (0.02-0.04 % of them)."""
-    names = [names] if isinstance(names, str) else names
-    ws = [ck.raw(n).float() for n in names]
+    names = [names] if isinstance(names, str) else names; f = _ahead.pop((id(ck), *names), None); return f.result() if f else _common_scale(ck, names)
+
+
+def _common_scale(ck, names):
+    ws = [ck.raw(n).view(torch.uint8) for n in names]
     ss = [ck.raw(n[: -len("weight")] + "scale").view(torch.uint8).int() - 127 for n in names]
-    top = max(int(s.max()) for s in ss)
+    top = max(int(s.max()) for s in ss); every = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
     out, err, tot = [], 0.0, 0.0
     for w, s in zip(ws, ss):
-        bo, bi = w.shape[0] // s.shape[0], w.shape[1] // s.shape[1]
-        v = w * torch.pow(2.0, (s - top).float()).repeat_interleave(bo, 0).repeat_interleave(bi, 1)
-        q = v.to(torch.float8_e4m3fn)
-        err += (q.float() - v).double().square().sum().item(); tot += v.double().square().sum().item()
-        out.append(q.view(torch.uint8))
+        bo, bi = w.shape[0] // s.shape[0], w.shape[1] // s.shape[1]; blocks = w.reshape(s.shape[0], bo, s.shape[1], bi).transpose(1, 2).contiguous()
+        for e in s.unique().tolist():                            # a byte has 256 values: what each becomes is computed once per exponent, then looked up
+            v = every * 2.0 ** (e - top); q = v.to(torch.float8_e4m3fn); at = s == e; x = blocks[at]; n = torch.bincount(x.flatten(), minlength=256).double(); ok = n > 0
+            err += (n * (q.float() - v).double().square())[ok].sum().item(); tot += (n * v.double().square())[ok].sum().item()
+            if e != top: blocks[at] = q.view(torch.uint8)[x.int()]
+        out.append(blocks.transpose(1, 2).reshape(w.shape))
     snr = 10 * math.log10(tot / max(err, 1e-300))
     return torch.cat(out).view(torch.float8_e4m3fn), 2.0 ** top, snr
 
@@ -312,8 +325,10 @@ class WindowAttention:
     far = NF > 0: also `NF * 128` rows of the compressed KV cache per token, picked by an index list: NF more cores per 16 heads, each
     with its own part of the softmax, joined exactly on the first core (S30)."""
 
-    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8, far=0, ys=0):
-        self.NF, self.FST = far, 4                                  # far parts, tile rows per part
+    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8, far=0, ys=0, block=0):
+        """block > 0 (DSpark's draft layers): rows 0 .. block - 1 are the drafts, which all see each other and the `window` main tokens before them; the other rows are main
+        tokens, of which only the first a (word 1 of pos) count: their KV enters the ring at pos, pos + 1, .., the drafts' at pos + a on, where the next main tokens replace it."""
+        self.block = block; self.NF, self.FST = far, 4                                  # far parts, tile rows per part
         self.dev, self.T, self.H, self.KT, self.win, self.hg = dev, tokens, heads, dim // 32, window, heads // groups
         self.slots = (window + tokens - 1 + 31) // 32 * 32 if tokens > 1 else window
         self.rt = 2 * freqs.shape[1] // 32
@@ -376,7 +391,7 @@ class WindowAttention:
         for j in (4, 10, 12, 13, 14, 18) if NF else (4,):           # copied to DEST in full fp32
             m[j] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = m
-        NFD = [("NF", str(NF))]
+        NFD = [("NF", str(NF))] + ([("BLOCK", str(self.block))] if self.block else [])
         kern = lambda f, ct, rt, c, cores=hub_set, d=(): ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=cores, compile_time_args=ct,
             runtime_args=rt, defines=self.defines + NFD + list(d), config=c, compiler_include_paths=[KDIR])
         ks = [kern("attn_reader.cpp", [T, self.slots, self.win, KT, self.rt] + sum((acc(x) for x in rd), []), rr, ttnn.ReaderConfigDescriptor()),

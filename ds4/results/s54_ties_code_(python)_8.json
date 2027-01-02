@@ -1,0 +1,25 @@
+{
+ "free": {
+  "layers": 320,
+  "different": 44,
+  "err_same": {
+   "median": 0.015084171667695045,
+   "p99": 0.11604191362857819,
+   "max": 0.12609775364398956
+  },
+  "err_different": {
+   "median": 0.10588216781616211,
+   "max": 0.14107534289360046
+  },
+  "score_gap": {
+   "median": 0.008341789245605469,
+   "max": 0.11952018737792969
+  }
+ },
+ "reference": {
+  "gap_6th_7th_median": 0.013988494873046875,
+  "share_of_gaps_below_0_01": 0.40937501192092896,
+  "aq_changes_scores_by_median": 0.0018482208251953125,
+  "aq_changes_experts_in": 85
+ }
+}

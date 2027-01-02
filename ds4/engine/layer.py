@@ -99,9 +99,11 @@ class Layer:
     """One decode layer's weights and state on the card."""
 
     def __init__(self, cfg, ck, L, ref_blk, expert_fmt=ttnn.bfloat8_b, dense_fmt=ttnn.bfloat8_b, n_experts=None,
-                 load_experts=True, l1_weights=(), tokens=1, prefetch=None):
+                 load_experts=True, l1_weights=(), tokens=1, prefetch=None, top_k=None, main_rows=0):
         dev = cfg.dev
         self.cfg, self.L, self.dev, self.T = cfg, L, dev, tokens      # tokens per step (native path only)
+        self.k = top_k or K                                           # routed experts per token
+        self.more_rows, ta = None, tokens + main_rows                 # draft layers: rows `tokens` .. ta - 1 of the attention's input are main-model tokens, added as `more_rows`; they only give their KV
         self.pf, self.next = prefetch, self                           # a Prefetch shared by the card's layers; `next`: layer that runs after this one
         p = f"layers.{L}."
         g = lambda n: ck.get(p + n)
@@ -121,7 +123,7 @@ class Layer:
         self.sh = sh = 2.0 ** -XS if self.native else 1.0                        # what feeds an FP8 GEMV carries this factor: see NativeGemv, xs
         if self.native:                       # the norms (S50): one op each, the first two with hc_pre inside, the last for q and kv together
             self.pre_norm = {n: Norm(dev, [g(f"{n}_norm.weight") * sh], tokens, pre=True) for n in ("attn", "ffn")}
-            self.qkv_norm = Norm(dev, [g("attn.q_norm.weight") * sh, g("attn.kv_norm.weight")], tokens, grid=(8, 7))
+            self.qkv_norm = Norm(dev, [g("attn.q_norm.weight") * sh, g("attn.kv_norm.weight")], ta, grid=(8, 7))
         else:
             self.attn_norm, self.ffn_norm = _Norm(cfg, g("attn_norm.weight"), 10), _Norm(cfg, g("ffn_norm.weight"), 10)
             self.q_norm, self.kv_norm = _Norm(cfg, g("attn.q_norm.weight"), 10), _Norm(cfg, g("attn.kv_norm.weight"), 8)
@@ -129,8 +131,8 @@ class Layer:
         if self.native:                       # the checkpoint's own FP8, multiplied as it is (S22)
             a = f"layers.{L}.attn."
             self.wqkv = Fp8Dense(dev, ck, [a + "wq_a.weight", a + "wkv.weight"], xs=XS)       # same input: one op
-            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=tokens, xs=XS)     # writes [tokens * NH, HD]
-            self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=tokens, window=ref_blk.attn.window_size,
+            self.wq_b = Fp8Dense(dev, ck, a + "wq_b.weight", heads=HD // 32, tokens=ta, xs=XS)     # writes [tokens * NH, HD]
+            self.attn = WindowAttention(dev, ref_blk.attn.freqs_cis, g("attn.attn_sink"), HD ** -0.5, tokens=ta, block=tokens if main_rows else 0, window=ref_blk.attn.window_size,
                                         far=4 if self.ratio else 0, ys=XS)           # + 512 rows of the compressed KV cache (S30)
             self.far = {}                     # compressed layers: cache=, idx= (device tensors owned by the source layers)
             self.source = None                # source_ops.Source of an index source layer
@@ -157,7 +159,7 @@ class Layer:
         self.gate_w = tile(g("ffn.gate.weight").t() / sh, dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
         self.gate_bias = g("ffn.gate.bias")
         if self.native:
-            self.gate_op = GateRoute(dev, self.gate_w, self.gate_bias, tokens, K, 1.5, xs=XS)
+            self.gate_op = GateRoute(dev, self.gate_w, self.gate_bias, tokens, self.k, 1.5, xs=XS)
         self.n_experts = n_experts or E
         self.expert_fmt = expert_fmt
         self.shared_in_sparse = expert_fmt in (ttnn.bfloat8_b, "fp4")
@@ -208,8 +210,8 @@ class Layer:
     def make_moe_ops(self):
         dev, (c13, c2) = self.dev, self.scales
         self.act = Act(dev, 10.0)
-        self.op13 = NativeGemv(dev, D, 2 * I, n4=K * self.T, n8=1, scale=c13, xs=XS, inflight=2)      # fewer pages in flight: shorter DRAM queues (S49)
-        self.op2 = NativeGemv(dev, I, D, n4=K * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS, inflight=2)
+        self.op13 = NativeGemv(dev, D, 2 * I, n4=self.k * self.T, n8=1, scale=c13, xs=XS, inflight=2)      # fewer pages in flight: shorter DRAM queues (S49)
+        self.op2 = NativeGemv(dev, I, D, n4=self.k * self.T, n8=1, scale=c2, per_slot_x=True, zero_skipped=self.T > 1, xs=XS, inflight=2)
 
     def share_experts(self, other):
         """Use another Layer object's experts on the card (same layer, other number of tokens per step)."""
@@ -363,6 +365,7 @@ class Layer:
             self.hc["ffn"](H, [self.pf.kernel(self.wq_b, HcMix.BUSY, 0, self.pf.HCW)])
 
     def attention_native(self, x):
+        if self.more_rows is not None: x = ttnn.add(x, self.more_rows, memory_config=L1)
         qr, kv = self.qkv_norm(self.wqkv(x))
         q = self.wq_b(qr)
         if self.source is not None:           # an index source picks the rows for itself and the layers after it (they share `far`)

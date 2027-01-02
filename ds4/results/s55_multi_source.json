@@ -1,0 +1,20 @@
+{
+ "T1": {
+  "tokens": 12,
+  "rows_differ_most": 3,
+  "worst_below_cut": 0.0009490888332948089,
+  "key_rel": 0.00895730685442686,
+  "kv_rel": 0.004734894260764122,
+  "rows_before_untouched": true,
+  "us": 165.0898666715269
+ },
+ "T4": {
+  "tokens": 12,
+  "rows_differ_most": 3,
+  "worst_below_cut": 0.0009490888332948089,
+  "key_rel": 0.00895730685442686,
+  "kv_rel": 0.004734894260764122,
+  "rows_before_untouched": true,
+  "us": 266.7021333157512
+ }
+}

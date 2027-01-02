@@ -1,74 +1,86 @@
 {
  "120": {
-  "gap_card": 0.01802539825439453,
+  "gap_card": 0.017907142639160156,
   "sixth": 81,
   "seventh": 371,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "121": {
-  "gap_card": 0.00067138671875,
+  "gap_card": 0.0006999969482421875,
   "sixth": 329,
   "seventh": 38,
-  "match": false
+  "match": false,
+  "op_as_host": true
  },
  "122": {
-  "gap_card": 0.0022563934326171875,
+  "gap_card": 0.002620697021484375,
   "sixth": 116,
   "seventh": 31,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "123": {
-  "gap_card": 0.001682281494140625,
+  "gap_card": 0.0017299652099609375,
   "sixth": 208,
   "seventh": 28,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "124": {
-  "gap_card": 0.010158538818359375,
+  "gap_card": 0.00888824462890625,
   "sixth": 187,
   "seventh": 164,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "125": {
-  "gap_card": 0.02923870086669922,
+  "gap_card": 0.02824687957763672,
   "sixth": 116,
   "seventh": 156,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "126": {
-  "gap_card": 0.036927223205566406,
+  "gap_card": 0.03547859191894531,
   "sixth": 31,
   "seventh": 104,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "127": {
-  "gap_card": 0.002399444580078125,
-  "sixth": 31,
+  "gap_card": 0.0001049041748046875,
+  "sixth": 205,
   "seventh": 180,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "128": {
-  "gap_card": 0.005329132080078125,
+  "gap_card": 0.0024843215942382812,
   "sixth": 2,
-  "seventh": 220,
-  "match": true
+  "seventh": 130,
+  "match": true,
+  "op_as_host": true
  },
  "129": {
-  "gap_card": 0.019908905029296875,
+  "gap_card": 0.019013404846191406,
   "sixth": 31,
   "seventh": 11,
-  "match": true
+  "match": true,
+  "op_as_host": true
  },
  "130": {
-  "gap_card": 0.0005064010620117188,
+  "gap_card": 0.001739501953125,
   "sixth": 197,
-  "seventh": 149,
-  "match": true
+  "seventh": 242,
+  "match": true,
+  "op_as_host": true
  },
  "131": {
-  "gap_card": 0.0003299713134765625,
+  "gap_card": 0.0008001327514648438,
   "sixth": 280,
   "seventh": 44,
-  "match": true
+  "match": true,
+  "op_as_host": true
  }
 }

@@ -50,7 +50,22 @@ class Checkpoint:
                     n = len(fd.read(min(b - a, 8 << 20))); assert n; a += n
 
     def raw(self, name):
+        d = os.environ.get("DS4_DENSE")
+        if d and ".experts." not in name and ".engram." not in name:
+            return self._dense(d, name).get_tensor(name)
         return self._open(self.map[name]).get_tensor(name)
+
+    def _dense(self, d, name):
+        """Everything of a layer but its experts (or embedding, head, final norm) as one file on a fast disk, made when it is first needed: in the checkpoint these
+        170 MB are spread over 7.8 GB."""
+        p = name.split("."); k = f"{p[0]}.{p[1]}." if p[0] in ("layers", "mtp") else p[0] + "."; f = os.path.join(d, f"dense_{k}safetensors")
+        if f not in self._files:
+            if not os.path.exists(f):
+                from safetensors.torch import save_file
+                os.makedirs(d, exist_ok=True); names = [n for n in self.map if n.startswith(k) and ".experts." not in n and ".engram." not in n]; t = f + f".{os.getpid()}.tmp"
+                save_file({n: self._open(self.map[n]).get_tensor(n).clone() for n in names}, t); os.replace(t, f)
+            self._files[f] = safe_open(f, framework="pt")
+        return self._files[f]
 
     def get(self, name):
         """float32, dequantized. `name` is the weight's name (…weight), its scale is found by itself."""

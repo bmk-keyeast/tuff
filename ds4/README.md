@@ -191,17 +191,21 @@ Measured with the first 12 tokens of a Korean text (`bench/s53_model.py`), which
 
 > 대한민국의 수도는 **서울특별시이다. 대한민국 헌법**    ("... is Seoul Special City. The Constitution of South Korea")
 
-That took 1406 expert loads and 196 replacements over 18 steps, 10–29 s for each new token, nearly all of it reading experts from a hard disk.
+That took 1406 expert loads and 196 replacements over 18 steps, 10–29 s for each new token, nearly all of it reading experts from a hard disk. With the packed
+experts already on a SATA SSD array (`DS4_PACKED`), the same run needs 0.9–2.4 s per new token.
 
-A text whose experts are all there runs at card speed. A new one does not: each token brings 40–240 experts the card has not seen, 19 MB each, at the speed of the disk.
+The first 8 tokens of a code text give the same picture: 8 of 8 next tokens as `ideal`, 7 of 8 as `aq`.
+
+A text whose experts are all there runs at card speed. A new one does not: each token brings 24–240 experts the card has not seen, 19 MB each, at the speed of the disk.
 
 ## What is left
 
-1. Speculative decoding in the whole-model engine: 2–5 tokens per step, draft layers and draft head are measured alone, not connected.
-2. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
-3. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
-4. What is not weight streaming is now about 120 µs of a layer's 763. Further fusing has little left to win.
-5. Compressed attention for 6 tokens at once: needs 120 cores as built, 110 exist.
+1. A text longer than about 28 tokens wants more experts than one card and 49 GB of SSD cache hold; the rest comes from a hard disk. The other cards of the lab have to hold them.
+2. Local engram tables (two of 101 GB). Until then `server.py` starts only with `--remote-engram`, because the rows it fetches tell something about the text.
+3. Mixed quantization below 4 bits for rarely used experts: with a DRAM-bound layer, time follows bytes.
+4. Batch several requests: 4 texts need 22.9 distinct experts for 4 tokens, one text only 15.4, so speculation uses each expert read better.
+5. What is not weight streaming is now about 120 µs of a layer's 763. Further fusing has little left to win.
+6. Compressed attention for 6 tokens at once: needs 120 cores as built, 110 exist.
 
 ## Device and software (measured)
 
@@ -217,6 +221,7 @@ A text whose experts are all there runs at card speed. A new one does not: each 
 ```sh
 source ~/tt-env/bin/activate
 export DS4_CACHE=/mnt/data500/ds4-cache                                                   # optional: packed FP4 pages, 7.6 GB per layer
+export DS4_PACKED=<dir on a fast disk> DS4_DENSE=<dir>                                    # optional, whole model: packed experts (at most DS4_PACKED_GB, 49) and the dense tensors (10 GB)
 python ds4/ref.py --layers 0 --prefill 120 --steps 12 [--no-actquant]           # CPU reference (real weights)
 python ds4/engine/test_steps.py ds4/results/ref_L0_p120_s12_noaq.pt fp4         # 12 steps, native formats (bfp8: the ttnn path)
 python ds4/bench/s8_layer_time.py 0 fp4                                         # layer time by trace replay

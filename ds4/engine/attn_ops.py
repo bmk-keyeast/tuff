@@ -10,6 +10,7 @@ class Indexer:
       -> uint32 row-major [tokens, K]; 0xFFFFFFFF = no row"""
 
     def __init__(self, dev, ratio, tokens=1, K=512, dim=128, max_rows=131072):
+        assert tokens <= 4, "one DEST register per token, and fp32 leaves four"
         self.dev, self.ratio, self.T, self.K, self.DT = dev, ratio, tokens, K, dim // 32
         G = dev.compute_with_storage_grid_size(); C = ttnn.CoreCoord
         self.W = G.x * G.y - 1                                       # workers; the last core is the root

@@ -1,62 +1,22 @@
 {
  "T1": {
-  "us": 762.9779333304516,
-  "attention_us": 291.44160001427133,
-  "moe_us": 397.8242333081046,
-  "per_token_us": 762.9779333304516,
+  "us": 762.9309999780768,
+  "attention_us": 292.0451000439546,
+  "moe_us": 398.5316333152393,
+  "per_token_us": 762.9309999780768,
   "worst_pcc": 0.9995735287666321,
   "wrong_experts": 2,
   "experts_read_last": 6,
   "experts_read_mean": 6.0
  },
- "T2": {
-  "us": 1005.8121000232252,
-  "attention_us": 295.2165666708121,
-  "moe_us": 672.0482000067326,
-  "per_token_us": 502.9060500116126,
-  "worst_pcc": 0.9995735287666321,
-  "wrong_experts": 2,
-  "experts_read_last": 11,
-  "experts_read_mean": 10.166666666666666
- },
- "T3": {
-  "us": 1184.4890333425915,
-  "attention_us": 299.0729333456935,
-  "moe_us": 864.1665999978916,
-  "per_token_us": 394.82967778086385,
-  "worst_pcc": 0.9995735287666321,
-  "wrong_experts": 2,
-  "experts_read_last": 15,
-  "experts_read_mean": 14.25
- },
  "T4": {
-  "us": 1344.774100016366,
-  "attention_us": 301.85516667794826,
-  "moe_us": 1039.253266662854,
-  "per_token_us": 336.1935250040915,
+  "us": 1346.4832333435577,
+  "attention_us": 302.9095333355751,
+  "moe_us": 1038.3079667008133,
+  "per_token_us": 336.6208083358894,
   "worst_pcc": 0.9995735287666321,
   "wrong_experts": 2,
   "experts_read_last": 18,
   "experts_read_mean": 18.333333333333332
- },
- "T5": {
-  "us": 1602.8506333289747,
-  "attention_us": 304.24966668457876,
-  "moe_us": 1284.1558666574808,
-  "per_token_us": 320.57012666579493,
-  "worst_pcc": 0.9995735287666321,
-  "wrong_experts": 2,
-  "experts_read_last": 23,
-  "experts_read_mean": 22.0
- },
- "T6": {
-  "us": 1765.4641333441152,
-  "attention_us": 308.43390001488535,
-  "moe_us": 1509.3719999943764,
-  "per_token_us": 294.2440222240192,
-  "worst_pcc": 0.9995735287666321,
-  "wrong_experts": 2,
-  "experts_read_last": 26,
-  "experts_read_mean": 24.5
  }
 }

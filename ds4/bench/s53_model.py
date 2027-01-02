@@ -30,14 +30,14 @@ def before(L):
     if L:
         x = torch.zeros(32, 5120); x[:4] = ref["ideal"]["h"][L - 1][pos]; p = torch.zeros(1, 3, 32, 32); p[0, 0, 0, :4] = ref["ideal"]["pre"][L - 1][pos]; to(x, m.H[L % 2]); to(p, m.PRE[L % 2])
 for pos in range(N):
-    err.append([]); noise.append([]); ok = [0]; n0 = m.pool.loads; t = m.step(int(ids[pos]), pos, {L: eng[L][pos] for L in eng}, each if ref else None, before if FORCE else None); picks.append(m.experts); outs.append(t); same += ok[0]; tot += layers
+    err.append([]); noise.append([]); ok = [0]; n0 = m.pool.loads; t = m.step([int(ids[pos])], pos, {L: eng[L][pos:pos + 1] for L in eng}, each if ref else None, before if FORCE else None); t = t and t[0]; picks.append(m.experts); outs.append(t); same += ok[0]; tot += layers
     if ref: log(f"position {pos}: error after layers 1/10/20/30/40 " + " ".join(f"{err[-1][min(i, layers) - 1]:.4f}" for i in (1, 10, 20, 30, 40)) + f"  (aq vs ideal at the end {noise[-1][-1]:.4f})  same experts in {ok[0]}/{layers} layers" + (f"  next token {t}, ideal {int(ref['ideal']['argmax'][pos])}, aq {int(ref['aq']['argmax'][pos])}" if layers == 40 else "") + f"  loaded {m.pool.loads - n0}, {time.time() - t0:.0f} s")
     else: log(f"position {pos}: token {t}, loaded {m.pool.loads - n0}, {time.time() - t0:.0f} s, finite {bool(torch.isfinite(ttnn.to_torch(m.H[layers % 2]).float()).all())}")
 res.update(loads=m.pool.loads, evictions=m.pool.evictions, outs=outs, err=err, noise=noise, same_experts=[same, tot], picks=picks, forced=FORCE)
 if m.pool.evictions == 0 and not FORCE:
     m.reset(); ts, again, missed = [], [], 0
     for pos in range(N):
-        t = time.perf_counter(); k, miss = m.fast(int(ids[pos]), pos, {L: eng[L][pos] for L in eng}); ts.append(time.perf_counter() - t); again.append(k); missed += len(miss)
+        t = time.perf_counter(); k, miss = m.fast([int(ids[pos])], pos, {L: eng[L][pos:pos + 1] for L in eng}); k = k and k[0]; ts.append(time.perf_counter() - t); again.append(k); missed += len(miss)
     n = 20; t = time.perf_counter()
     for _ in range(n): [m._run(k) for k in m.tid]
     ttnn.synchronize_device(dev); chain = (time.perf_counter() - t) / n

@@ -35,6 +35,8 @@ void kernel_main() {
     constexpr auto t4 = TensorAccessorArgs<t3.next_compile_time_args_offset()>();
     const uint32_t l_m = l_i + 2048;
     noc_async_read(TensorAccessor(t4, get_arg_val<uint32_t>(5)).get_noc_addr(0), l_m, E * 2);
+    constexpr auto t5 = TensorAccessorArgs<t4.next_compile_time_args_offset()>();
+    noc_async_read(TensorAccessor(t5, get_arg_val<uint32_t>(6)).get_noc_addr(0), l_w, 32);
     noc_async_read_barrier();
 #endif
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
@@ -54,10 +56,14 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
     invalidate_l1_cache();
-    uint32_t slot_expert[S], used = 0;
+    uint32_t slot_expert[S], used = 0, live = T;
+#ifdef MAP                                           // word 2 of the position tensor: how many rows are real tokens (0: all); the others pick no expert
+    const uint32_t n_live = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(l_w)[2];
+    if (n_live && n_live < T) live = n_live;
+#endif
     static uint16_t wt[S][T];
     for (uint32_t i = 0; i < S; ++i) for (uint32_t t = 0; t < T; ++t) wt[i][t] = 0;
-    for (uint32_t t = 0; t < T; ++t) {
+    for (uint32_t t = 0; t < live; ++t) {
 #ifdef LISTS
         int32_t top[K]; uint32_t at[K]; float s[K], sum = 0;
         for (uint32_t k = 0; k < K; ++k) { top[k] = INT32_MIN; at[k] = 0; s[k] = 0; }

@@ -24,7 +24,7 @@ void kernel_main() {
     noc_async_read(sp.get_noc_addr(0), scr, 32);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    const uint32_t p0 = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr), p = p0 + t;
+    const uint32_t p0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[0], a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr)[1], p = position(p0, a, t);
     noc_async_read(st.get_noc_addr(p), scr + 64, RT * 128);        // 16 RT cos (fp32), then 16 RT sin
     const uint32_t qb = get_write_ptr(cb_q), rb = get_write_ptr(cb_r), mb = get_write_ptr(cb_m);
     const uint32_t row = t * 2 + b / 2, half = (b & 1) * HALF;
@@ -41,10 +41,14 @@ void kernel_main() {
     cb_push_back(cb_r, 1 + 2 * RT);
     if (b == 0) cb_push_back(cb_kv, KT);
     // window mask: column 0 of tile j holds, per ring slot, 0 or -1e30; cb_sel is [1, 0, ..] per row
-    const uint32_t last = p0 + T - 1;
+#ifdef BLOCK
+    const uint32_t last = p0 + a + BLOCK - 1, from = p0 + a - 1, to = last;            // every draft sees all drafts and the WIN main tokens before them
+#else
+    const uint32_t last = p0 + T - 1, from = p, to = p;
+#endif
     uint32_t slot = last % NS;
     for (uint32_t i = 0; i < NS; ++i) {                              // slot holds position last - i (if that is >= 0)
-        const bool ok = last >= i && last - i <= p && last - i + WIN > p;
+        const bool ok = last >= i && last - i <= to && last - i + WIN > from;
         if (!ok) reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mb)[(slot / 32) * 1024 + (slot % 32) * 16 + (slot % 32 >= 16 ? 256 : 0)] = 0xF149;
         slot = slot ? slot - 1 : NS - 1;
     }

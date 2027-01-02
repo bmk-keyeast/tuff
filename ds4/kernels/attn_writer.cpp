@@ -1,6 +1,6 @@
 // Window attention core (t, b), output side: token t's rotated KV row into the ring (b = 0), then the 16 heads' outputs into
 // the grouped-projection input [1, G, 32, ..]: head h -> group h / HG, tiles (h % HG) KT .., row t.
-#include "api/dataflow/dataflow_api.h"
+#include "attn_common.h"
 void kernel_main() {
     constexpr uint32_t T = get_compile_time_arg_val(0), NS = get_compile_time_arg_val(1), KT = get_compile_time_arg_val(2), HG = get_compile_time_arg_val(3);
     const uint32_t a_ring = get_arg_val<uint32_t>(0), a_out = get_arg_val<uint32_t>(1), a_pos = get_arg_val<uint32_t>(2);
@@ -17,10 +17,16 @@ void kernel_main() {
         noc_async_read(sp.get_noc_addr(0), scr, 32);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        const uint32_t slot = (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr) + t) % NS, r = slot % 32, off = (r < 16 ? r : r + 16) * 32;
+        const volatile tt_l1_ptr uint32_t* pa = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(scr);
+        const uint32_t slot = position(pa[0], pa[1], t) % NS, r = slot % 32, off = (r < 16 ? r : r + 16) * 32;
         cb_wait_front(cb_kvr, KT);
         const uint32_t s = get_read_ptr(cb_kvr) + t * 32;
-        for (uint32_t k = 0; k < KT; ++k) {
+#ifdef BLOCK
+        const bool keep = t < BLOCK || t - BLOCK < pa[1];                // rejected main tokens leave no row
+#else
+        constexpr bool keep = true;
+#endif
+        for (uint32_t k = 0; keep && k < KT; ++k) {
             const uint64_t d = sr.get_noc_addr(slot / 32 * KT + k, off);
             noc_async_write(s + k * 1024, d, 32);
             noc_async_write(s + k * 1024 + 512, d + 512, 32);
