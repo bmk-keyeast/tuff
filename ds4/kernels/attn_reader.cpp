@@ -1,13 +1,7 @@
 // Window attention core (token t, head block b of 16 heads). Builds everything that depends on the position on the card: the
 // rotation tiles from a cos/sin table, the ring slots and the window mask. Core (t, 0) also rotates token t's new KV row and
 // stores it in the ring; the other cores wait for all T rows before they read the ring.
-#include "api/dataflow/dataflow_api.h"
-#include <cstring>
-inline uint32_t bf16(uint32_t u) { return (u + 0x7FFF + ((u >> 16) & 1)) >> 16; }
-inline void zero(uint32_t addr, uint32_t bytes) {
-    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
-    for (uint32_t i = 0; i < bytes; i += MEM_ZEROS_SIZE) noc_async_read(z, addr + i, MEM_ZEROS_SIZE);
-}
+#include "attn_common.h"
 void kernel_main() {
     constexpr uint32_t T = get_compile_time_arg_val(0), NS = get_compile_time_arg_val(1), WIN = get_compile_time_arg_val(2), KT = get_compile_time_arg_val(3);
     constexpr uint32_t RT = get_compile_time_arg_val(4);      // tiles of the rotated part (the last RT of KT)
@@ -43,20 +37,7 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(cb_q, KT); cb_push_back(cb_s, 1);
     invalidate_l1_cache();
-    // rotation tiles: [0] identity, [1..RT] R(p), [RT + 1 ..] R(p)^-1; x' = x @ R, 2x2 blocks [[c, s], [-s, c]]
-    volatile tt_l1_ptr uint16_t* R = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rb);
-    const volatile tt_l1_ptr uint32_t* cs = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(scr + 64);
-    for (uint32_t i = 0; i < 16; ++i) { R[i * 17] = 0x3F80; R[768 + i * 17] = 0x3F80; }
-    for (uint32_t r = 0; r < RT; ++r) {
-        volatile tt_l1_ptr uint16_t* f = R + (1 + r) * 1024;
-        volatile tt_l1_ptr uint16_t* v = R + (1 + RT + r) * 1024;
-        for (uint32_t i = 0; i < 16; ++i) {                          // pair i: columns 2 i, 2 i + 1, inside face 0 or 3
-            const uint32_t c = bf16(cs[r * 16 + i]), s = bf16(cs[RT * 16 + r * 16 + i]), n = s ^ 0x8000;
-            const uint32_t j = (i & 7) * 2, o = (i < 8 ? 0 : 768) + j * 17;
-            f[o] = c; f[o + 17] = c; f[o + 1] = s; f[o + 16] = n;
-            v[o] = c; v[o + 17] = c; v[o + 1] = n; v[o + 16] = s;
-        }
-    }
+    rotation_tiles<RT>(rb, scr + 64);
     cb_push_back(cb_r, 1 + 2 * RT);
     if (b == 0) cb_push_back(cb_kv, KT);
     // window mask: column 0 of tile j holds, per ring slot, 0 or -1e30; cb_sel is [1, 0, ..] per row
@@ -77,4 +58,10 @@ void kernel_main() {
     for (uint32_t i = 0; i < ST * KT; ++i) noc_async_read(sr.get_noc_addr(i), kb + i * 2048, 2048);
     noc_async_read_barrier();
     cb_push_back(cb_k, ST * KT);
+#if NF > 0                                            // the far cores have written their parts into these two rings
+    volatile tt_l1_ptr uint32_t* far = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    noc_semaphore_wait(far, NF);
+    *far = 0;
+    cb_push_back(13, NF); cb_push_back(14, NF * KT);
+#endif
 }

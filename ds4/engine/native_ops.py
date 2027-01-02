@@ -251,9 +251,12 @@ def fp8_common_scale(ck, names):
 class WindowAttention:
     """Sliding-window attention of `tokens` consecutive tokens in one op (kernels/attn_*.cpp): the position comes from a device
     tensor, so one trace serves every step. ring [slots, 512]: KV rows at position % slots (slots >= window + tokens - 1: a
-    draft token never overwrites a row an earlier one still needs, and rejected drafts are simply written over)."""
+    draft token never overwrites a row an earlier one still needs, and rejected drafts are simply written over).
+    far = NF > 0: also `NF * 128` rows of the compressed KV cache per token, picked by an index list: NF more cores per 16 heads, each
+    with its own part of the softmax, joined exactly on the first core (S30)."""
 
-    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8):
+    def __init__(self, dev, freqs, sink, scale, tokens=1, heads=64, dim=512, window=128, groups=8, far=0):
+        self.NF, self.FST = far, 4                                  # far parts, tile rows per part
         self.dev, self.T, self.H, self.KT, self.win, self.hg = dev, tokens, heads, dim // 32, window, heads // groups
         self.slots = (window + tokens - 1 + 31) // 32 * 32 if tokens > 1 else window
         self.rt = 2 * freqs.shape[1] // 32
@@ -265,7 +268,7 @@ class WindowAttention:
         self.defines = [("SCALE_HI", str(b >> 16)), ("SCALE_LO", str(b & 0xFFFF))]
         G = dev.compute_with_storage_grid_size()
         self.nb = heads // 16
-        self.xy = [ttnn.CoreCoord(i % G.x, i // G.x) for i in range(tokens * self.nb)]
+        self.xy = [ttnn.CoreCoord(i % G.x, i // G.x) for i in range(tokens * self.nb * (1 + far))]      # hubs, then far cores
         self.BUSY = len(self.xy)
         self.cores = ttnn.num_cores_to_corerangeset(len(self.xy), G, row_wise=True)
         # written by the op, zero elsewhere for ever (rows of absent tokens must stay finite)
@@ -278,10 +281,14 @@ class WindowAttention:
             r[q % self.slots] = kv[q % self.win]
         return ttnn.from_torch(r, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=ttnn.L1_MEMORY_CONFIG)
 
-    def __call__(self, q, kv, ring, pos, extra=()):
+    def __call__(self, q, kv, ring, pos, extra=(), cache=None, idx=None):
         """q [tokens * heads, dim] tiles, kv [32, dim] (row t), pos: uint32 [1, 8] row-major device tensor. extra: kernels for
-        the cores this op leaves idle (Prefetch)."""
-        KT, T, ST = self.KT, self.T, self.slots // 32
+        the cores this op leaves idle (Prefetch). far: cache [rows, dim] bf16 row-major (DRAM), idx [tokens, far * 128] uint32
+        row-major (0xFFFFFFFF: no row)."""
+        KT, T, ST, NF, FST = self.KT, self.T, self.slots // 32, self.NF, self.FST
+        hubs, farc = self.xy[:T * self.nb], self.xy[T * self.nb:]
+        G = self.dev.compute_with_storage_grid_size()
+        hub_set = ttnn.num_cores_to_corerangeset(len(hubs), G, row_wise=True)
         half = ttnn.TileDescriptor(16, 32, False)
         def cb(i, fmt, page, n, h=True):
             f = dict(buffer_index=i, data_format=fmt, page_size=page)
@@ -290,25 +297,46 @@ class WindowAttention:
         cbs = [cb(0, B, 1024, KT), cb(1, B, 2048, 1 + 2 * self.rt, False), cb(2, B, 2048, ST * KT, False), cb(3, B, 2048, ST, False), cb(4, F, 2048, 1),
                cb(5, B, 1024, KT), cb(6, ttnn.uint32, 64 + 128 * self.rt, 1, False), cb(7, ttnn.uint32, 64, 1, False), cb(8, F, 2048, KT), cb(9, F, 2048, ST),
                cb(10, F, 2048, KT), cb(11, B, 1024, 1), cb(16, B, 1024, KT), cb(17, B, 1024, KT)]
+        if NF:
+            assert FST <= ST
+            page = idx.buffer_aligned_page_size()
+            cbs[7] = cb(7, ttnn.uint32, max(64, page), 1, False)
+            cbs += [cb(12, F, 2048, 1), cb(13, F, 2048, NF), cb(14, F, 2048, NF * KT), cb(15, B, 2048, FST * KT, False), cb(18, F, 2048, 2), cb(19, F, 2048, KT)]
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         rr, rw, rc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         nocs = []
-        for c in self.xy:
+        for c in hubs:
             v = self.dev.worker_core_from_logical_core(c); nocs += [v.x, v.y]
         rd = [q, kv, ring, self.table, self.sink, pos]; wr = [ring, self.out, pos]
-        for i, c in enumerate(self.xy):
+        for i, c in enumerate(hubs):
             t, b = divmod(i, self.nb)
             rr[c.x][c.y] = [x.buffer_address() for x in rd] + [t, b]
-            rw[c.x][c.y] = [x.buffer_address() for x in wr] + [t, b, len(self.xy)] + (nocs if b == 0 else [])
+            rw[c.x][c.y] = [x.buffer_address() for x in wr] + [t, b, len(hubs)] + (nocs if b == 0 else [])
             rc[c.x][c.y] = [int(b == 0)]
         cfg = ttnn.ComputeConfigDescriptor()
         cfg.math_fidelity = ttnn.MathFidelity.HiFi4; cfg.fp32_dest_acc_en = True; cfg.dst_full_sync_en = True; cfg.math_approx_mode = False
-        m = [ttnn.UnpackToDestMode.Default] * 64; m[4] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        m = [ttnn.UnpackToDestMode.Default] * 64
+        for j in (4, 10, 12, 13, 14, 18) if NF else (4,):           # copied to DEST in full fp32
+            m[j] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = m
-        kern = lambda f, ct, rt, c: ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=self.cores, compile_time_args=ct, runtime_args=rt,
-                                                          defines=self.defines, config=c, compiler_include_paths=[KDIR])
+        NFD = [("NF", str(NF))]
+        kern = lambda f, ct, rt, c, cores=hub_set, d=(): ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=cores, compile_time_args=ct,
+            runtime_args=rt, defines=self.defines + NFD + list(d), config=c, compiler_include_paths=[KDIR])
         ks = [kern("attn_reader.cpp", [T, self.slots, self.win, KT, self.rt] + sum((acc(x) for x in rd), []), rr, ttnn.ReaderConfigDescriptor()),
               kern("attn_writer.cpp", [T, self.slots, KT, self.hg] + sum((acc(x) for x in wr), []), rw, ttnn.WriterConfigDescriptor()),
               kern("attn_compute.cpp", [KT, ST, self.rt], rc, cfg)]
-        return ttnn.generic_op(rd + [self.out], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[
-            ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]))
+        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]
+        if NF:
+            fr, fw, fc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs(); fd = [q, self.table, pos, idx, cache]
+            for i, c in enumerate(farc):
+                h, part = divmod(i, NF); t, b = divmod(h, self.nb); v = self.dev.worker_core_from_logical_core(hubs[h])
+                fr[c.x][c.y] = [x.buffer_address() for x in fd] + [t, b, part]
+                fw[c.x][c.y] = [part, v.x, v.y]
+                fc[c.x][c.y] = [0]
+            far_set = ttnn.CoreRangeSet({ttnn.CoreRange(c, c) for c in farc})
+            ks += [kern("attn_far_reader.cpp", [FST, KT, self.rt, page] + sum((acc(x) for x in fd), []), fr, ttnn.ReaderConfigDescriptor(), far_set),
+                   kern("attn_far_writer.cpp", [KT], fw, ttnn.WriterConfigDescriptor(), far_set),
+                   kern("attn_compute.cpp", [KT, FST, self.rt], fc, cfg, far_set, [("FAR", "1")])]
+            sems.append(ttnn.SemaphoreDescriptor(id=1, core_ranges=self.cores, initial_value=0))
+            rd = rd + [idx, cache]
+        return ttnn.generic_op(rd + [self.out], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=sems))
