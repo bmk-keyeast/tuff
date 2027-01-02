@@ -228,6 +228,7 @@ class GateRoute:
         self.dev, self.T, self.K, self.KT, self.E, self.NE, self.nk = dev, tokens, k, w.shape[0] // 32, w.shape[1], w.shape[1] // 32, tokens * k + 1
         self.w = w if isinstance(w, ttnn.Tensor) else up(w, ttnn.bfloat16); self.b = up(bias[None].expand(32, -1), ttnn.float32)
         self.scale, self.one = struct.unpack("<I", struct.pack("<f", scale * 2.0 ** -xs))[0], (127 - xs) << 7
+        self.map = self.idx = None                                  # map: [1, E] uint16 row-major L1, expert -> slot (expert_pool.py); idx: a fixed output [1, 1, 1, 2 nk]
         G = dev.compute_with_storage_grid_size(); self.G = G
         self.workers = ttnn.num_cores_to_corerangeset(self.NE, G, row_wise=True); self.all = ttnn.num_cores_to_corerangeset(self.NE + 1, G, row_wise=True)
         r = ttnn.CoreCoord(self.NE % G.x, self.NE // G.x); self.root, self.rset, self.BUSY = r, ttnn.CoreRangeSet({ttnn.CoreRange(r, r)}), self.NE + 1
@@ -235,7 +236,8 @@ class GateRoute:
     def __call__(self, x, extra=()):
         """x [32, D] bf16 L1 -> idx [1, 1, 1, nk] uint16 row-major, w [1, nk, 32, 1] bf16 tiles."""
         al = lambda shape, dt, lay: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, lay, self.dev, ttnn.L1_MEMORY_CONFIG)
-        idx, w = al([1, 1, 1, self.nk], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        mp = [self.map] if self.map is not None else []
+        idx, w = self.idx if self.idx is not None else al([1, 1, 1, self.nk * (1 + len(mp))], ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT), al([1, self.nk, 32, 1], ttnn.bfloat16, ttnn.TILE_LAYOUT)
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args()); T, K, page = self.T, self.K, idx.buffer_aligned_page_size(); up = lambda n: (n + 63) // 64 * 64
         half = ttnn.TileDescriptor(16, 32, False)
         def cb(i, fmt, size, n, tile=None):
@@ -247,14 +249,14 @@ class GateRoute:
         for c in range(self.NE):
             i, j = c % self.G.x, c // self.G.x
             rr[i][j], rw[i][j] = [self.w.buffer_address(), self.b.buffer_address(), c], [x.buffer_address(), c, v.x, v.y]
-        rt[self.root.x][self.root.y] = [0, 0, idx.buffer_address(), w.buffer_address(), self.scale]
+        rt[self.root.x][self.root.y] = [0, 0, idx.buffer_address(), w.buffer_address(), self.scale] + [t.buffer_address() for t in mp]
         kern = lambda f, cores, ct, rt, cfg, d=(): ttnn.KernelDescriptor(kernel_source=os.path.join(KDIR, f), core_ranges=cores, compile_time_args=ct, runtime_args=rt, config=cfg, defines=list(d), compiler_include_paths=[KDIR])
         cc = ttnn.ComputeConfigDescriptor(); cc.math_fidelity = ttnn.MathFidelity.HiFi4; cc.fp32_dest_acc_en = True; cc.math_approx_mode = False
         m = [ttnn.UnpackToDestMode.Default] * 64; m[2] = ttnn.UnpackToDestMode.UnpackToDestFp32; cc.unpack_to_dest_mode = m
         ks = [kern("gate_reader.cpp", self.workers, [self.KT, self.NE] + acc(self.w) + acc(self.b), rr, ttnn.ReaderConfigDescriptor()),
               kern("gate_writer.cpp", self.workers, [self.KT, T, K] + acc(x), rw, ttnn.WriterConfigDescriptor()), kern("gate_compute.cpp", self.workers, [self.KT], ttnn.RuntimeArgs(), cc),
-              kern("route.cpp", self.rset, [T, K, self.E, page, self.one] + acc(x) + acc(x) + acc(idx) + acc(w), rt, ttnn.ReaderConfigDescriptor(), [("LISTS", "1")])]
-        ttnn.generic_op([x, self.w, self.b, idx, w], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=self.all, initial_value=0) for i in (0,)]))
+              kern("route.cpp", self.rset, [T, K, self.E, page, self.one] + acc(x) + acc(x) + acc(idx) + acc(w) + sum((acc(t) for t in mp), []), rt, ttnn.ReaderConfigDescriptor(), [("LISTS", "1")] + [("MAP", "1")] * len(mp))]
+        ttnn.generic_op([x, self.w, self.b] + mp + [idx, w], ttnn.ProgramDescriptor(kernels=ks + list(extra), cbs=cbs, semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=self.all, initial_value=0) for i in (0,)]))
         return idx, w
 
 

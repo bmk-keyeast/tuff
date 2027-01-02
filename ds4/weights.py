@@ -29,6 +29,26 @@ class Checkpoint:
             self._files[fname] = safe_open(os.path.join(self.root, fname), framework="pt")
         return self._files[fname]
 
+    def spans(self, prefix):
+        """(file, [(first byte, last byte + 1) of the scales and of the weights]) of the expert `prefix`: each is one piece of its shard."""
+        f = self.map[prefix + "w1.weight"]; self._hdr = getattr(self, "_hdr", {})
+        if f not in self._hdr:
+            with open(os.path.join(self.root, f), "rb") as fd:
+                n = int.from_bytes(fd.read(8), "little"); self._hdr[f] = 8 + n, json.loads(fd.read(n))
+        o, h = self._hdr[f]; out = []
+        for k in ("scale", "weight"):
+            d = [h[f"{prefix}{w}.{k}"]["data_offsets"] for w in ("w1", "w2", "w3")]; out.append((o + min(a for a, _ in d), o + max(b for _, b in d)))
+        return os.path.join(self.root, f), out
+
+    def fetch(self, prefix):
+        """Reads those pieces in one go, so that the tensors then come from the page cache: a hard disk loses most of its speed to the page faults of several threads."""
+        f, ps = self.spans(prefix)
+        with open(f, "rb", buffering=0) as fd:
+            for a, b in ps:
+                fd.seek(a)
+                while a < b:
+                    n = len(fd.read(min(b - a, 8 << 20))); assert n; a += n
+
     def raw(self, name):
         return self._open(self.map[name]).get_tensor(name)
 

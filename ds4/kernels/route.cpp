@@ -2,6 +2,8 @@
 // scale * score / sum(score) (score = without the bias). Output: slot -> expert list (uint16) and, per slot, a tile whose
 // column 0 holds the weight of every token row (bf16). An expert picked by several tokens gets one slot (the slots after it
 // move up); slots left over are marked SKIP, weight 0. The last slot is the shared expert, weight 1 for every token.
+// MAP: the card holds only some experts. A table [E] uint16 turns expert -> slot of the pool (0xFFFF: not on the card); the list then has the slots first and
+// the experts after them ([S + 1] each). One that is missing reads slot 0 with weight 0 and the host, which sees the experts, loads it and repeats the layer.
 // LISTS: the gate's workers (gate_writer.cpp) send the K best of 32 experts each; this core only merges them.
 #include "api/dataflow/dataflow_api.h"
 #include <cstring>
@@ -29,6 +31,12 @@ void kernel_main() {
     const uint32_t buf = get_write_ptr(0);           // [T][E] scores, [T][E] biased, one weight tile, the index page
 #ifdef LISTS
     const uint32_t l_w = buf, l_i = l_w + 2048;
+#ifdef MAP
+    constexpr auto t4 = TensorAccessorArgs<t3.next_compile_time_args_offset()>();
+    const uint32_t l_m = l_i + 2048;
+    noc_async_read(TensorAccessor(t4, get_arg_val<uint32_t>(5)).get_noc_addr(0), l_m, E * 2);
+    noc_async_read_barrier();
+#endif
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     noc_semaphore_wait(sem, NT); *sem = 0;
     const volatile tt_l1_ptr int32_t* lists = reinterpret_cast<const volatile tt_l1_ptr int32_t*>(get_write_ptr(4));
@@ -92,6 +100,15 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* ids = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l_i);
     for (uint32_t i = 0; i < S; ++i) ids[i] = i < used ? slot_expert[i] : SKIP;
     ids[S] = 0;                                      // the FP8 slot does not read its index
+#ifdef MAP
+    const volatile tt_l1_ptr uint16_t* map = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(l_m);
+    for (uint32_t i = 0; i < S; ++i) {
+        ids[S + 1 + i] = ids[i];
+        if (i >= used) continue;
+        ids[i] = map[slot_expert[i]];
+        if (ids[i] == SKIP) { ids[i] = 0; for (uint32_t t = 0; t < T; ++t) wt[i][t] = 0; }
+    }
+#endif
     noc_async_write(l_i, si.get_noc_addr(0), IDX_PAGE);
     volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l_w);
     for (uint32_t i = 0; i < 1024; ++i) w[i] = 0;

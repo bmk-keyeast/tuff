@@ -15,6 +15,7 @@ CORE = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0,
 class Source:
     def __init__(self, cfg, ck, L, freqs_cis, ratio, owns_kv, cache=None, keys=None):
         """cache [rows, 512] bf16 row-major, keys [rows, 128] bf16 tiles, both in DRAM: the shared tensors this layer appends to or reads."""
+        self.next = None                                                                                   # if set: where a step leaves its kv | score; whoever set it copies it to `state` before the next step, so a step can be repeated
         dev = cfg.dev; self.cfg, self.dev, self.ratio, self.owns, self.cache, self.keys = cfg, dev, ratio, owns_kv, cache, keys
         a = f"layers.{L}.attn."; g = lambda n: ck.get(a + n)
         self.wq = Fp8Dense(dev, ck, a + "indexer.wq_b.weight", heads=4, xs=XS)                                   # -> [32 heads, 128]
@@ -47,7 +48,7 @@ class Source:
                 kv, sc = ttnn.slice(c, (0, 0), (32, 512)), ttnn.slice(c, (0, 512), (32, 1024))
                 k0, s0 = ttnn.slice(self.state, (0, 0), (32, 512)), ttnn.slice(self.state, (0, 512), (32, 1024))
                 lat = ttnn.add(k0, ttnn.multiply(ttnn.sigmoid(ttnn.subtract(sc, s0)), ttnn.subtract(kv, k0)), dtype=ttnn.bfloat16)
-                ttnn.copy(c, self.state)
+                ttnn.copy(c, self.state if self.next is None else self.next)
             else:
                 lat = ttnn.typecast(c, ttnn.bfloat16)
             lat = self.n1(lat, 1e-20)

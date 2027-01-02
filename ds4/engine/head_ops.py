@@ -50,11 +50,11 @@ def _gemv(dev, k, n, tp, pb, fid, *defs):
 
 class Head:
     def __init__(self, cfg, w, tokens=1, K=256, per_core=24, write=False):
-        """w: [V, 5120] bf16 (host)"""
+        """w: [V, 5120] bf16 (host; cloned: from_torch hangs on a tensor that is mapped from a file)"""
         dev = cfg.dev; self.cfg, self.dev, self.T, self.K, self.P, self.V, self.write = cfg, dev, tokens, K, per_core, w.shape[0], write
         ps = [pack_bfp4(w[i:i + 8192]) for i in range(0, self.V, 8192)]
         self.w4 = upload_pages(dev, torch.cat([p for p, _ in ps])); self.err = max(float(e.max()) for _, e in ps) / D ** 0.5
-        self.rows = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)
+        self.rows = ttnn.from_torch(w.clone(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=DR)
         self.g = _gemv(dev, D, self.V, 8, 4608, ttnn.MathFidelity.LoFi)
 
     def rank(self, x):

@@ -151,13 +151,13 @@ def make_args(M, max_seq_len=4096):
 
 
 def load_block(M, args, ck, L, experts=True):
-    """experts=False: the routed experts stay without data (7 GB less to read; enough for everything but ffn.forward)."""
+    """experts=False: the routed experts stay without data (7 GB less to read; enough for everything but ffn.forward).
+    experts="lazy": each one is read when a token first needs it."""
     with torch.device("meta"):
         blk = M.Block(L, args, None)
     pre = f"layers.{L}."
-    for n, p in list(blk.named_parameters()):
-        if not experts and ".experts." in n:
-            continue
+
+    def put(n, p):
         t = ck.raw(pre + n)
         if p.dtype == torch.float4_e2m1fn_x2:
             t = t.view(torch.uint8).view(torch.float4_e2m1fn_x2)
@@ -172,6 +172,26 @@ def load_block(M, args, ck, L, experts=True):
         for q in path:
             mod = getattr(mod, q)
         mod._parameters[leaf] = t
+        if leaf == "weight" and getattr(mod, "scale", None) is not None:
+            t.scale = mod.scale
+        elif leaf == "scale" and mod._parameters.get("weight") is not None:
+            mod._parameters["weight"].scale = t
+
+    lazy = {}
+    for n, p in list(blk.named_parameters()):
+        if experts is not True and ".experts." in n:
+            lazy.setdefault(int(n.split(".experts.")[1].split(".")[0]), []).append((n, p))
+        else:
+            put(n, p)
+    if experts == "lazy":
+        for e, ps in lazy.items():
+            def hook(mod, _in, e=e, ps=ps):
+                if ps and hasattr(ck, "fetch"):
+                    ck.fetch(f"{pre}ffn.experts.{e}.")
+                for n, p in ps:
+                    put(n, p)
+                ps.clear()
+            blk.ffn.experts[e].register_forward_pre_hook(hook)
     for mod in blk.modules():
         if getattr(mod, "scale", None) is not None and "weight" in mod._parameters:
             mod.weight.scale = mod.scale

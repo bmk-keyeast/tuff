@@ -146,11 +146,12 @@ class Layer:
             self.wo_a = tile(woa.transpose(1, 2).unsqueeze(0), dev, dense_fmt, DR)   # [1, 8, 4096, 1024]
             self.wo_b = tile(g("attn.wo_b.weight").t(), dev, dense_fmt, DR)
         self.sink = g("attn.attn_sink")                               # [64]
-        C, S, J = rope_tables(ref_blk.attn.freqs_cis)
-        self.J_host = J
-        Ci, Si, _ = rope_tables(ref_blk.attn.freqs_cis, inverse=True)
-        self.rope_host = (C, S, Ci, Si)
-        self.J = tile(J, dev)
+        if not self.native:
+            C, S, J = rope_tables(ref_blk.attn.freqs_cis)
+            self.J_host = J
+            Ci, Si, _ = rope_tables(ref_blk.attn.freqs_cis, inverse=True)
+            self.rope_host = (C, S, Ci, Si)
+            self.J = tile(J, dev)
         self.win = ref_blk.attn.window_size
         # --- MoE
         self.gate_w = tile(g("ffn.gate.weight").t() / sh, dev, ttnn.bfloat16, DR)   # stored bf16 in the checkpoint: exact
